@@ -193,6 +193,16 @@ static int helper_pick(int argc, wchar_t **argv) {
     return sh_pick_path(folder, (const uint16_t *)argv[2]) ? 0 : 1;
 }
 
+static int helper_fs(int argc, wchar_t **argv) {
+    if (argc < 3) return 2;
+    uint64_t hv = 0;
+    for (const wchar_t *p = argv[1]; *p >= L'0' && *p <= L'9'; p++) {
+        hv = hv * 10ULL + (uint64_t)(*p - L'0');
+    }
+    int32_t is_fs = (_wcsicmp(argv[2], L"0") != 0) ? 1 : 0;
+    return sh_mark_fullscreen(hv, is_fs) ? 0 : 1;
+}
+
 void WINAPI LyarisEntry(void) {
     int argc = 0;
     wchar_t **argv = parse_argv_w(GetCommandLineW(), &argc);
@@ -211,6 +221,8 @@ void WINAPI LyarisEntry(void) {
             rc = helper_reveal(sub_argc, sub_argv);
         } else if (_wcsicmp(sub_argv[0], L"--pick") == 0) {
             rc = helper_pick(sub_argc, sub_argv);
+        } else if (_wcsicmp(sub_argv[0], L"--fs") == 0) {
+            rc = helper_fs(sub_argc, sub_argv);
         } else if (_wcsicmp(sub_argv[0], L"--taskbar") == 0) {
             rc = helper_taskbar(sub_argc, sub_argv);
         } else if (_wcsicmp(sub_argv[0], L"--shell-policy") == 0) {

@@ -4,7 +4,6 @@
 #include <string.h>
 
 #define TIMER_CARET     1u
-#define TIMER_TRAY      2u
 #define STRIP_ROWS      1
 #define MAX_TEXT        512
 #define MAX_VIS_ROWS    11
@@ -407,9 +406,12 @@ typedef struct {
     int32_t win_x;
     int32_t win_y;
     bool visible;
-    HWND raised_tray;
-    HWND raised_prev_fg;
+    bool showing;
+    HWND fs_win;
+    HWND last_fs_hwnd;
+    HANDLE fs_proc;
     uint64_t shown_tick;
+    uint64_t hidden_tick;
 
     int32_t last_mx;
     int32_t last_my;
@@ -505,16 +507,6 @@ static bool is_fullscreen_on(HWND hwnd, const RECT *mon) {
     RECT r;
     if (!GetWindowRect(hwnd, &r)) return false;
     return r.left <= mon->left && r.top <= mon->top && r.right >= mon->right && r.bottom >= mon->bottom;
-}
-
-static HWND taskbar_for_monitor(HMONITOR mon) {
-    HWND primary = FindWindowW(L"Shell_TrayWnd", NULL);
-    if (primary && MonitorFromWindow(primary, MONITOR_DEFAULTTONEAREST) == mon) return primary;
-    HWND h = NULL;
-    while ((h = FindWindowExW(NULL, h, L"Shell_SecondaryTrayWnd", NULL)) != NULL) {
-        if (MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == mon) return h;
-    }
-    return primary;
 }
 
 static void cfg_rows_free(Ui *u) {
@@ -680,10 +672,6 @@ static void ui_apply_theme(Ui *u) {
     u->theme_applied = true;
 
     if (need_rebind) {
-        if (u->raised_tray) {
-            SetWindowPos(u->raised_tray, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
         SetWindowPos(u->hwnd, HWND_TOPMOST, u->win_x, u->win_y, u->m.w, u->win_h,
                      SWP_NOACTIVATE | SWP_FRAMECHANGED);
         ShowWindow(u->hwnd, SW_SHOW);
@@ -737,6 +725,19 @@ static void ui_spawn_taskbar(const Ui *u, bool hide) {
     const wchar_t *args[2] = { L"--taskbar", hide ? L"hide" : L"show" };
     HANDLE h = ui_spawn_helper(u, args, 2, CREATE_NO_WINDOW, false);
     if (h) CloseHandle(h);
+}
+
+static void ui_spawn_fs(Ui *u, HWND fs_hwnd, bool is_fs) {
+    if (!fs_hwnd) return;
+    if (u->fs_proc) {
+        WaitForSingleObject(u->fs_proc, 120);
+        CloseHandle(u->fs_proc);
+        u->fs_proc = NULL;
+    }
+    wchar_t hbuf[24];
+    fmt_u64_w(hbuf, (uint64_t)(uintptr_t)fs_hwnd, 1);
+    const wchar_t *args[3] = { L"--fs", hbuf, is_fs ? L"1" : L"0" };
+    u->fs_proc = ui_spawn_helper(u, args, 3, CREATE_NO_WINDOW, false);
 }
 
 static void ui_spawn_shell_policy(const Ui *u, bool disable) {
@@ -1352,10 +1353,6 @@ static void ui_enter_page(Ui *u, UiPage pg, size_t initial_sel, size_t initial_s
 
 static void ui_finish_picker(Ui *u, bool ok) {
     u->picker_open = false;
-    if (u->raised_tray) {
-        SetWindowPos(u->raised_tray, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    }
     SetWindowPos(u->hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
     WBuf ppath = {0};
@@ -1495,9 +1492,43 @@ static void ui_cancel_capture(Ui *u) {
     }
 }
 
+static void ui_force_foreground(HWND hwnd, bool focus) {
+    SetForegroundWindow(hwnd);
+    if (GetForegroundWindow() == hwnd) {
+        if (focus) SetFocus(hwnd);
+        return;
+    }
+    hotkey_tap_noop();
+    SetForegroundWindow(hwnd);
+    if (GetForegroundWindow() == hwnd) {
+        if (focus) SetFocus(hwnd);
+        return;
+    }
+    HWND fg = GetForegroundWindow();
+    DWORD cur_tid = GetCurrentThreadId();
+    DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
+    if (fg_tid && fg_tid != cur_tid) {
+        AttachThreadInput(cur_tid, fg_tid, TRUE);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        if (focus) SetFocus(hwnd);
+        AttachThreadInput(cur_tid, fg_tid, FALSE);
+    } else {
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        if (focus) SetFocus(hwnd);
+    }
+}
+
+static bool any_mouse_down(void) {
+    return GetAsyncKeyState(VK_LBUTTON) < 0 ||
+           GetAsyncKeyState(VK_RBUTTON) < 0 ||
+           GetAsyncKeyState(VK_MBUTTON) < 0;
+}
+
 static void ui_show(Ui *u) {
     if (u->visible) {
-        SetForegroundWindow(u->hwnd);
+        ui_force_foreground(u->hwnd, true);
         return;
     }
     HWND prev_fg = GetForegroundWindow();
@@ -1529,46 +1560,33 @@ static void ui_show(Ui *u) {
     u->search_hist.cursor = u->search_hist.count;
     ui_refresh(u, true);
 
-    u->raised_tray = NULL;
-    u->raised_prev_fg = NULL;
-    HWND want_tray = NULL;
-    if (u->cfg.show_taskbar && prev_fg != u->hwnd && is_fullscreen_on(prev_fg, &mi.rcMonitor)) {
-        want_tray = taskbar_for_monitor(mon);
+    u->fs_win = NULL;
+    if (u->cfg.show_taskbar) {
+        HWND fs_cand = prev_fg;
+        if ((!fs_cand || fs_cand == u->hwnd) &&
+            u->last_fs_hwnd && (GetTickCount64() - u->hidden_tick) < 1000ULL &&
+            is_fullscreen_on(u->last_fs_hwnd, &mi.rcMonitor)) {
+            fs_cand = u->last_fs_hwnd;
+        }
+        if (fs_cand && fs_cand != u->hwnd && is_fullscreen_on(fs_cand, &mi.rcMonitor)) {
+            u->fs_win = fs_cand;
+            u->last_fs_hwnd = fs_cand;
+            ui_spawn_fs(u, fs_cand, false);
+        }
     }
 
     ui_reposition(u);
     int32_t x = u->win_x;
     int32_t y = u->win_y;
 
-    if (want_tray) {
-        AllowSetForegroundWindow(ASFW_ANY);
-        hotkey_tap_noop();
-        SetForegroundWindow(want_tray);
-        SendMessageTimeoutW(want_tray, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 50, NULL);
-        SetWindowPos(want_tray, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        u->raised_tray = want_tray;
-        u->raised_prev_fg = prev_fg;
-    }
-
+    u->showing = true;
     SetWindowPos(u->hwnd, HWND_TOPMOST, x, y, u->m.w, u->win_h, SWP_NOACTIVATE);
     u->visible = true;
     u->shown_tick = GetTickCount64();
     ShowWindow(u->hwnd, SW_SHOW);
-    SetForegroundWindow(u->hwnd);
-    if (GetForegroundWindow() != u->hwnd) {
-        hotkey_tap_noop();
-        SetForegroundWindow(u->hwnd);
-    }
-    SetFocus(u->hwnd);
-    if (u->raised_tray) {
-        SetWindowPos(u->raised_tray, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        SetWindowPos(u->hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SetTimer(u->hwnd, TIMER_TRAY, 40, NULL);
-    }
+    ui_force_foreground(u->hwnd, true);
     ui_redraw(u);
+    u->showing = false;
     SetTimer(u->hwnd, TIMER_CARET, caret_blink_ms(), NULL);
     POINT cur = {0, 0};
     GetCursorPos(&cur);
@@ -1580,38 +1598,34 @@ static void ui_show(Ui *u) {
 }
 
 static void ui_hide_with(Ui *u, bool restore_prev, HWND next_fg) {
+    (void)next_fg;
     if (!u->visible) return;
     if (u->page == PAGE_SEARCH && u->text_len > 0) {
         search_hist_push(&u->search_hist, u->text, u->text_len);
     }
     ui_cancel_capture(u);
     u->visible = false;
+    u->showing = false;
+    u->hidden_tick = GetTickCount64();
     u->page = PAGE_SEARCH;
     u->adding_item = false;
     u->editing_placeholder = false;
     u->edit_sub_idx = -1;
 
-    HWND tray = u->raised_tray;
-    HWND prev_fg = u->raised_prev_fg;
-    u->raised_tray = NULL;
-    u->raised_prev_fg = NULL;
+    HWND fs_win = u->fs_win;
+    u->fs_win = NULL;
 
     ShowWindow(u->hwnd, SW_HIDE);
     KillTimer(u->hwnd, TIMER_CARET);
-    KillTimer(u->hwnd, TIMER_TRAY);
     if (u->drag_text) {
         ReleaseCapture();
         u->drag_text = false;
     }
-    if (tray) {
-        HWND fg = next_fg ? next_fg : GetForegroundWindow();
-        if (restore_prev || fg == prev_fg) {
-            SetWindowPos(tray, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            if (prev_fg && IsWindow(prev_fg) && IsWindowVisible(prev_fg)) {
-                SetWindowPos(tray, prev_fg, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                if (restore_prev) SetForegroundWindow(prev_fg);
-            }
+    if (fs_win) {
+        if (restore_prev && IsWindow(fs_win) && IsWindowVisible(fs_win)) {
+            SetForegroundWindow(fs_win);
         }
+        ui_spawn_fs(u, fs_win, true);
     }
 
     ui_fonts_free(u);
@@ -2621,15 +2635,13 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_ACTIVATE:
             if ((wp & 0xFFFFu) == WA_INACTIVE && u->visible) {
-                if (u->picker_open || u->applying_theme) return 0;
-                if (u->raised_tray) {
-                    bool recent = (GetTickCount64() - u->shown_tick) < 120ULL;
-                    HWND fg = GetForegroundWindow();
-                    if (recent && (fg == u->raised_tray || !fg)) {
-                        SetForegroundWindow(hwnd);
-                        SetFocus(hwnd);
-                        return 0;
-                    }
+                if (u->picker_open || u->applying_theme || u->showing) return 0;
+                bool recent = (GetTickCount64() - u->shown_tick) < 200ULL;
+                if (recent && !any_mouse_down() && !(GetAsyncKeyState(VK_MENU) < 0 && GetAsyncKeyState(VK_TAB) < 0)) {
+                    u->showing = true;
+                    ui_force_foreground(hwnd, true);
+                    u->showing = false;
+                    return 0;
                 }
                 ui_hide_with(u, false, (HWND)lp);
             }
@@ -2745,14 +2757,6 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == TIMER_CARET) {
                 u->caret_on = !u->caret_on;
                 ui_redraw_range(u, 0, u->m.input_h);
-            } else if (wp == TIMER_TRAY) {
-                KillTimer(hwnd, TIMER_TRAY);
-                if (u->visible && u->raised_tray) {
-                    SetWindowPos(u->raised_tray, HWND_TOPMOST, 0, 0, 0, 0,
-                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                }
             }
             return 0;
         case WM_PAINT: {
@@ -2899,6 +2903,7 @@ void ui_run(bool show_now) {
 
     hotkey_uninstall(hwnd);
     g_ui = NULL;
+    if (u->fs_proc) CloseHandle(u->fs_proc);
     ui_fonts_free(u);
     ui_surfaces_free(u);
     indexer_destroy(u->indexer);

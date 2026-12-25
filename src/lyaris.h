@@ -458,6 +458,7 @@ int32_t sh_open(const uint16_t *target, const uint16_t *verb);
 int32_t sh_run(const uint16_t *cmdline, const uint16_t *verb);
 int32_t sh_reveal(const uint16_t *target);
 int32_t sh_pick_path(int32_t pick_folder, const uint16_t *out_path);
+int32_t sh_mark_fullscreen(uint64_t hwnd_val, int32_t is_fs);
 int32_t sh_taskbar_start_btn(const uint16_t *dll_path, int32_t hide);
 int helper_taskbar(int argc, wchar_t **argv);
 

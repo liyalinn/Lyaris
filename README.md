@@ -12,7 +12,7 @@ Single `~126 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependen
 
 ## Size & RAM
 
-- **Binary:** `126.5 KB` single portable executable (5 core Win32 DLLs, zero CRT)
+- **Binary:** `126.0 KB` single portable executable (5 core Win32 DLLs, zero CRT)
 - **Config:** Stored inside `lyaris.exe` (NTFS Alternate Data Stream)
 
 | Setup | Idle RAM | Background Processes |

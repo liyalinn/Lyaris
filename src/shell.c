@@ -621,6 +621,47 @@ int32_t sh_pick_path(int32_t pick_folder, const uint16_t *out_path_u) {
     return ok;
 }
 
+typedef struct Tbl2 Tbl2;
+typedef struct {
+    HRESULT(STDMETHODCALLTYPE *QueryInterface)(Tbl2 *, REFIID, void **);
+    ULONG(STDMETHODCALLTYPE *AddRef)(Tbl2 *);
+    ULONG(STDMETHODCALLTYPE *Release)(Tbl2 *);
+    HRESULT(STDMETHODCALLTYPE *HrInit)(Tbl2 *);
+    HRESULT(STDMETHODCALLTYPE *AddTab)(Tbl2 *, HWND);
+    HRESULT(STDMETHODCALLTYPE *DeleteTab)(Tbl2 *, HWND);
+    HRESULT(STDMETHODCALLTYPE *ActivateTab)(Tbl2 *, HWND);
+    HRESULT(STDMETHODCALLTYPE *SetActiveAlt)(Tbl2 *, HWND);
+    HRESULT(STDMETHODCALLTYPE *MarkFullscreenWindow)(Tbl2 *, HWND, BOOL);
+} Tbl2Vtbl;
+struct Tbl2 { const Tbl2Vtbl *lpVtbl; };
+
+int32_t sh_mark_fullscreen(uint64_t hwnd_val, int32_t is_fs) {
+    static const CLSID kCLSID_TaskbarList = {
+        0x56fdf344, 0xfd6d, 0x11d0, {0x95, 0x8a, 0x00, 0x60, 0x97, 0xc9, 0xa0, 0x90}
+    };
+    static const IID kIID_ITaskbarList2 = {
+        0x602d4995, 0xb13a, 0x429b, {0xa6, 0x6e, 0x19, 0x35, 0xe4, 0x4f, 0x43, 0x17}
+    };
+    if (!hwnd_val) return 0;
+    HMODULE ole = LoadLibraryW(L"ole32.dll");
+    if (!ole) return 0;
+    PFN_CoInitializeEx pInit = (PFN_CoInitializeEx)(void *)GetProcAddress(ole, "CoInitializeEx");
+    PFN_CoCreateInstance pCreate = (PFN_CoCreateInstance)(void *)GetProcAddress(ole, "CoCreateInstance");
+    PFN_CoUninitialize pUninit = (PFN_CoUninitialize)(void *)GetProcAddress(ole, "CoUninitialize");
+    if (!pInit || !pCreate || !pUninit) return 0;
+    if (FAILED(pInit(NULL, COINIT_APARTMENTTHREADED))) return 0;
+    int32_t ok = 0;
+    Tbl2 *tbl = NULL;
+    if (SUCCEEDED(pCreate(&kCLSID_TaskbarList, NULL, CLSCTX_INPROC_SERVER, &kIID_ITaskbarList2, (void **)&tbl)) && tbl) {
+        if (SUCCEEDED(tbl->lpVtbl->HrInit(tbl))) {
+            ok = SUCCEEDED(tbl->lpVtbl->MarkFullscreenWindow(tbl, (HWND)(uintptr_t)hwnd_val, is_fs ? TRUE : FALSE)) ? 1 : 0;
+        }
+        tbl->lpVtbl->Release(tbl);
+    }
+    pUninit();
+    return ok;
+}
+
 typedef HRESULT(WINAPI *PFN_InitXamlDiagEx)(PCWSTR, DWORD, PCWSTR, PCWSTR, CLSID, PCWSTR);
 
 int32_t sh_taskbar_start_btn(const uint16_t *dll_path_u, int32_t hide) {
