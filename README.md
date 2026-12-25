@@ -1,0 +1,78 @@
+<div align="center">
+
+# Lyaris
+
+A minimal native application and file launcher for Windows 11 written in pure CRT-free C.
+
+<img src="assets/preview.png" width="820" alt="Lyaris">
+
+Single `~126 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependencies
+
+</div>
+
+## Size & RAM
+
+- **Binary:** `126.5 KB` single portable executable (5 core Win32 DLLs, zero CRT)
+- **Config:** Stored inside `lyaris.exe` (NTFS Alternate Data Stream)
+
+| Setup | Idle RAM | Background Processes |
+|---|---|---|
+| **Lyaris** (Disabled Windows Start) | **~0.1–0.4 MB** (~1.3–2 MB commit) | `lyaris.exe` |
+| **Windows Start only** | **~80–150+ MB** (~150–300+ MB commit) | `StartMenuExperienceHost.exe`, `SearchHost.exe`, `WSearch` |
+
+## Configure
+
+Open **Configure** directly inside Lyaris.
+
+<div align="center">
+  <img src="assets/settings.png" width="820" alt="Lyaris Settings">
+</div>
+
+<br>
+
+| Option | Default | Values |
+|---|---|---|
+| `Start at Login` | `On` | `On`, `Off` |
+| `Disable Windows Start` | `Off` | `On`, `Off` |
+| `Trim Memory` | `On` | `On`, `Off` |
+| `Show Taskbar` | `On` | `On`, `Off` |
+| `Theme` | `Auto` | `Auto`, `Dark`, `Light` |
+| `Backdrop` | `Glass` | `Glass`, `Acrylic`, `Mica`, `Solid` |
+| `Opacity` | `16%` | `0%` – `90%` |
+| `Width` | `80%` | `60%` – `200%` |
+| `Height` | `100%` | `70%` – `150%` |
+| `Position X` | `0` | `-80` – `80` |
+| `Position Y` | `-56` | `-80` – `80` |
+| `Font` | `Bahnschrift` | Installed Windows fonts |
+| `Placeholder` | *(blank)* | Custom text |
+| `Index User Folders` | `On` | `On`, `Off` |
+| `Max Files` | `60000` | `10000` – `500000` |
+| `Open` | `Alt+Space` | `Win`, `LWin`, `RWin`, or key combo |
+| `Favorite` | `Ctrl+F` | Key combo or `None` |
+| `Hide` | `Ctrl+H` | Key combo or `None` |
+| `Open Explorer` | `Ctrl+E` | Key combo or `None` |
+| `Web Search` | `Ctrl+S` | Key combo or `None` |
+| `Run as Admin` | `Ctrl+Shift+Enter` | Key combo or `None` |
+| `Quick Launch` | `Alt` | Modifier (`Alt`, `Ctrl`, `Shift`, combo, or `None`) + `1`–`9` |
+| `New Item` | `Ctrl+N` | Key combo or `None` |
+| `Delete Item` | `Ctrl+X` | Key combo or `None` |
+| `Back` | `Ctrl+B` | Key combo or `None` |
+| `Reset Default` | `Ctrl+D` | Key combo or `None` |
+| `Extra Folders` | `0` | Folder picker list |
+| `Custom Commands` | `40` | `Name \| aliases = command` (`@` hides console) |
+| `Hidden Items` | `0` | File picker list |
+
+## Build
+
+Requires MinGW-w64 GCC (`gcc`, `g++`, `windres`, `objdump`).
+
+```powershell
+.\build.ps1            # native CPU build
+.\build.ps1 -Portable  # universal x86-64 build
+```
+
+Output: `build\lyaris.exe`.
+
+## License
+
+[MIT License](LICENSE)
