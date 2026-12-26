@@ -542,7 +542,7 @@ bool parse_keybind_list(const char *s, KeybindList *kl_out) {
 static const char kDefaultCmdsPacked[] =
     "Shutdown\0shut down,power off\0@shutdown.exe /s /t 0\0"
     "Restart\0reboot\0@shutdown.exe /r /t 0\0"
-    "Sleep\0suspend\0rundll32.exe powrprof.dll,SetSuspendState 0,1,0\0"
+    "Sleep\0suspend\0lyaris:sleep\0"
     "Lock\0lock pc,lock screen\0rundll32.exe user32.dll,LockWorkStation\0"
     "Sign Out\0signout,log off,logoff,logout\0@shutdown.exe /l\0"
     "Empty Recycle Bin\0recycle bin,empty trash,clear bin\0@powershell.exe -NoProfile -Command Clear-RecycleBin -Force -ErrorAction SilentlyContinue\0"

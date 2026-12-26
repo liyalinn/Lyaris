@@ -117,6 +117,7 @@ typedef BOOL(WINAPI *PFN_Swca)(HWND, WindowCompositionAttribData *);
 typedef BOOL(WINAPI *PFN_SetDpiCtx)(HANDLE);
 typedef UINT(WINAPI *PFN_GetDpiForWin)(HWND);
 typedef HRESULT(WINAPI *PFN_GetDpiForMon)(HMONITOR, int, UINT *, UINT *);
+typedef BOOLEAN(WINAPI *PFN_SetSuspendState)(BOOLEAN, BOOLEAN, BOOLEAN);
 
 typedef struct {
     DWORD dwStyle;
@@ -993,6 +994,7 @@ static void ui_build_settings_rows(Ui *u) {
                         (c->backdrop == BACKDROP_SOLID ? "Solid" : "Glass"));
                     gl = GLYPH_PALETTE; break;
                 case SET_OPACITY: {
+                    if (c->backdrop != BACKDROP_GLASS) continue;
                     lbl = "Opacity"; gl = GLYPH_PALETTE;
                     size_t n = fmt_u64(val, c->opacity); val[n++] = '%'; val[n] = 0; break;
                 }
@@ -2635,6 +2637,23 @@ static bool is_configure_target(const uint16_t *t, size_t len) {
            (len == ll && _wcsnicmp((const wchar_t *)t, kLoc, ll) == 0);
 }
 
+static bool is_sleep_target(const uint16_t *t, size_t len) {
+    static const wchar_t kNew[] = L"lyaris:sleep";
+    static const wchar_t kOld[] = L"rundll32.exe powrprof.dll,SetSuspendState 0,1,0";
+    size_t nl = (sizeof(kNew) / sizeof(wchar_t)) - 1;
+    size_t ol = (sizeof(kOld) / sizeof(wchar_t)) - 1;
+    return (len == nl && _wcsnicmp((const wchar_t *)t, kNew, nl) == 0) ||
+           (len == ol && _wcsnicmp((const wchar_t *)t, kOld, ol) == 0);
+}
+
+static void ui_trigger_sleep(void) {
+    HMODULE pp = LoadLibraryW(L"powrprof.dll");
+    if (!pp) return;
+    PFN_SetSuspendState fn = (PFN_SetSuspendState)(void *)GetProcAddress(pp, "SetSuspendState");
+    if (fn) fn(FALSE, FALSE, FALSE);
+    FreeLibrary(pp);
+}
+
 static void ui_activate(Ui *u, size_t idx, bool as_admin) {
     if (u->page != PAGE_SEARCH) {
         if (u->editing_setting >= 0 || u->adding_item || u->edit_sub_idx >= 0) {
@@ -2658,6 +2677,18 @@ static void ui_activate(Ui *u, size_t idx, bool as_admin) {
     size_t tlen = u->items.items[idx].target_len;
     if (kind == KIND_COMMAND && !as_admin && is_configure_target(u->items.items[idx].target, tlen)) {
         ui_enter_page(u, PAGE_SETTINGS, 0, 0);
+        return;
+    }
+    if (kind == KIND_COMMAND && is_sleep_target(u->items.items[idx].target, tlen)) {
+        if (u->text_len > 0) search_hist_push(&u->search_hist, u->text, u->text_len);
+        uint16_t *target = (uint16_t *)xwcsdup_n(u->items.items[idx].target, tlen);
+        ui_hide(u);
+        if (target) {
+            history_bump(&u->history, target, tlen);
+            free(target);
+        }
+        if (u->cfg.trim_memory) ui_trim(u);
+        ui_trigger_sleep();
         return;
     }
 

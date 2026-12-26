@@ -377,9 +377,12 @@ static void test_in_ui_config_mutations_and_hotkeys(void) {
 }
 
 static void test_config_atomic_ini_roundtrip(void) {
+    wchar_t tdir[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, tdir);
+    CHECK(n > 0 && n < MAX_PATH);
     WBuf p = {0};
-    CHECK(local_dir(&p));
-    CHECK(wb_push_wstr(&p, L"\\lyaris_unit_test.ini"));
+    CHECK(wb_push_slice(&p, (const uint16_t *)tdir, n));
+    CHECK(wb_push_wstr(&p, L"lyaris_unit_test.ini"));
     const char *payload = "[general]\ntrim_memory=false\n[appearance]\nbackdrop=mica\n";
     CHECK(write_file_atomic((const wchar_t *)p.data, payload, strlen(payload)));
     ByteBuf read = {0};
@@ -674,6 +677,70 @@ static void test_web_search_url_and_fav_compact(void) {
     config_free(&c);
 }
 
+static void test_favorites_ranking_and_sleep_default(void) {
+    Config cfg;
+    config_init_default(&cfg);
+    bool found_sleep = false;
+    for (size_t i = 0; i < cfg.n_commands; i++) {
+        if (strcmp(cfg.commands[i].title, "Sleep") == 0 &&
+            strcmp(cfg.commands[i].target, "lyaris:sleep") == 0) {
+            found_sleep = true;
+            break;
+        }
+    }
+    CHECK(found_sleep);
+
+    WBuf strs = {0};
+    AppsCache ac = {0};
+    AppItem items[3];
+    const wchar_t *names[3] = { L"Chrome Browser", L"Codex", L"Code" };
+    const wchar_t *launches[3] = { L"app:chrome", L"app:codex", L"app:code" };
+    for (int i = 0; i < 3; i++) {
+        uint32_t no = (uint32_t)strs.len, nl = (uint32_t)wcslen(names[i]);
+        wb_push_slice(&strs, (const uint16_t *)names[i], nl);
+        uint32_t lo = (uint32_t)strs.len, ll = (uint32_t)wcslen(launches[i]);
+        wb_push_slice(&strs, (const uint16_t *)launches[i], ll);
+        uint32_t o8 = (uint32_t)ac.names8.len;
+        wtf8_push(&ac.names8, (const uint16_t *)names[i], nl);
+        items[i] = (AppItem){ o8, (uint32_t)(ac.names8.len - o8), no, nl, lo, ll, NO_ICON };
+    }
+    ac.base = (const uint8_t *)strs.data;
+    ac.len = strs.len * 2;
+    ac.strings_off = 0;
+    ac.icons_off = ac.len;
+    ac.apps = items;
+    ac.n_apps = 3;
+    ac.folder_icon = NO_ICON;
+    ac.file_icon = NO_ICON;
+
+    History hist = {0};
+    Favorites favs = {0};
+    favorites_toggle(&favs, FAV_APP, (const uint16_t *)L"app:chrome", 10);
+    favorites_toggle(&favs, FAV_APP, (const uint16_t *)L"app:codex", 9);
+    favorites_toggle(&favs, FAV_APP, (const uint16_t *)L"app:code", 8);
+
+    SearchCtx cx = { &ac, NULL, &hist, &favs, &cfg, 0 };
+    ResultList rl = {0};
+
+    search_run(L"", 0, &cx, &rl);
+    CHECK(rl.len == 3);
+    CHECK(wcscmp((const wchar_t *)rl.items[0].title, L"Chrome Browser") == 0);
+    CHECK(wcscmp((const wchar_t *)rl.items[1].title, L"Codex") == 0);
+    CHECK(wcscmp((const wchar_t *)rl.items[2].title, L"Code") == 0);
+
+    search_run(L"code", 4, &cx, &rl);
+    CHECK(rl.len >= 2);
+    CHECK(wcscmp((const wchar_t *)rl.items[0].title, L"Code") == 0);
+    CHECK(wcscmp((const wchar_t *)rl.items[1].title, L"Codex") == 0);
+
+    result_list_free(&rl);
+    bb_free(&ac.names8);
+    wb_free(&strs);
+    favorites_free(&favs);
+    history_free(&hist);
+    config_free(&cfg);
+}
+
 int main(void) {
     printf("Running Lyaris pure-C unit tests...\n");
     RUN(test_match_tiers_ordered);
@@ -691,6 +758,7 @@ int main(void) {
     RUN(test_command_history_and_drive_root_path);
     RUN(test_multi_hotkey_ini_and_parent_path_search);
     RUN(test_web_search_url_and_fav_compact);
+    RUN(test_favorites_ranking_and_sleep_default);
     RUN(test_fmt_and_parse_numbers);
     RUN(test_in_ui_config_mutations_and_hotkeys);
     RUN(test_config_atomic_ini_roundtrip);

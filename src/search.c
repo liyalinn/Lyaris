@@ -83,7 +83,7 @@ static uint16_t cmd_glyph(const char *title, const char *target) {
     };
     static const char kRules[] =
         "\x02\x00" "shutdown\0"                 "\x02\x00" "power off\0"
-        "\x01\x01" "setsuspendstate\0"          "\x02\x01" "sleep\0"        "\x02\x01" "suspend\0"
+        "\x01\x01" "setsuspendstate\0"          "\x01\x01" "lyaris:sleep\0" "\x02\x01" "sleep\0" "\x02\x01" "suspend\0"
         "\x01\x02" "lockworkstation\0"
         "\x01\x03" "logoff\0"                   "\x02\x03" "sign out\0"
         "\x01\x04" "recyclebin\0"               "\x02\x04" "recycle\0"      "\x02\x04" "trash\0"
@@ -541,9 +541,10 @@ static int cmp_item_score_desc(const void *a, const void *b) {
     return _wcsicmp((const wchar_t *)ra->target, (const wchar_t *)rb->target);
 }
 
-static int cmp_item_fav_rank(const void *a, const void *b) {
-    int ra = ((const ResultItem *)a)->fav_rank, rb = ((const ResultItem *)b)->fav_rank;
-    return ra < rb ? -1 : (ra > rb ? 1 : 0);
+static int cmp_fav_hit_desc(const void *a, const void *b) {
+    const ResultItem *ra = (const ResultItem *)a, *rb = (const ResultItem *)b;
+    if (ra->score != rb->score) return ra->score < rb->score ? 1 : -1;
+    return ra->fav_rank < rb->fav_rank ? -1 : (ra->fav_rank > rb->fav_rank ? 1 : 0);
 }
 
 static bool w_eq(const uint16_t *a, size_t al, const uint16_t *b, size_t bl) {
@@ -854,14 +855,14 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
     for (int s = 0; s < 3; s++) {
         for (size_t i = 0; i < srcs[s]->len; i++) {
             ResultItem it = srcs[s]->items[i];
-            if (it.favorited) rl_push(&fav_hits, it);
+            if (it.favorited && it.score >= 6000) rl_push(&fav_hits, it);
             else rl_push(rests[s], it);
         }
         free(srcs[s]->items);
         srcs[s]->items = NULL; srcs[s]->len = 0; srcs[s]->cap = 0;
     }
 
-    if (fav_hits.len > 1) qsort(fav_hits.items, fav_hits.len, sizeof(ResultItem), cmp_item_fav_rank);
+    if (fav_hits.len > 1) qsort(fav_hits.items, fav_hits.len, sizeof(ResultItem), cmp_fav_hit_desc);
     for (size_t i = 0; i < fav_hits.len; i++) {
         if (out->len < max_rows) rl_push(out, fav_hits.items[i]);
         else { free(fav_hits.items[i].title); free(fav_hits.items[i].target); }

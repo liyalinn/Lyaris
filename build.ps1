@@ -96,6 +96,16 @@ if ($LASTEXITCODE -ne 0) { throw "windres failed" }
 
 if (-not $NoTest) {
     Write-Host "[4/5] Building & running unit test suite..."
+    $crtTestExe = Join-Path $build 'test_crt.exe'
+    & $gcc @commonFlags -D_CRTIMP= -O2 -nostdlib -fno-builtin -fno-tree-loop-distribute-patterns `
+        -e TestCrtEntry `
+        (Join-Path $root 'tests\test_crt.c') `
+        (Join-Path $root 'src\crt.c') `
+        -o $crtTestExe -lkernel32
+    if ($LASTEXITCODE -ne 0) { throw "crt test compilation failed" }
+    & $crtTestExe
+    if ($LASTEXITCODE -ne 0) { throw "crt unit tests failed" }
+
     $testExe = Join-Path $build 'test_lyaris.exe'
     & $gcc @commonFlags -O2 `
         (Join-Path $root 'tests\test_lyaris.c') `
