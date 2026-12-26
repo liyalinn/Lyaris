@@ -2305,6 +2305,10 @@ static bool ui_handle_capture_keydown(Ui *u, uint16_t vk) {
         if (is_modifier_vk(vk)) return true;
         uint32_t hmods = (alt ? HK_MOD_ALT : 0u) | (ctrl ? HK_MOD_CTRL : 0u) | (shift ? HK_MOD_SHIFT : 0u) |
                          ((u->cap_win_vk != 0 || key_down(VK_LWIN) || key_down(VK_RWIN)) ? HK_MOD_WIN : 0u);
+        if ((hmods & (HK_MOD_ALT | HK_MOD_CTRL | HK_MOD_WIN)) == 0 && !(vk >= VK_F1 && vk <= VK_F24)) {
+            MessageBeep(MB_ICONWARNING);
+            return true;
+        }
         char raw[64];
         if (format_hotkey_raw(hmods, vk, raw, sizeof(raw))) {
             ui_commit_hotkey_capture(u, raw);
@@ -2315,6 +2319,10 @@ static bool ui_handle_capture_keydown(Ui *u, uint16_t vk) {
     if (is_modifier_vk(vk)) return true;
     if ((vk == VK_BACK || vk == VK_DELETE) && mods == 0) {
         ui_commit_hotkey_capture(u, "none");
+        return true;
+    }
+    if ((mods & (MOD_BIT_ALT | MOD_BIT_CTRL)) == 0 && !(vk >= VK_F1 && vk <= VK_F24)) {
+        MessageBeep(MB_ICONWARNING);
         return true;
     }
     char raw[64];

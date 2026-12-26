@@ -73,6 +73,16 @@ int helper_shell_policy(int argc, wchar_t **argv) {
             }
         }
         for (size_t i = 0; i < sizeof(kShellPolicies) / sizeof(kShellPolicies[0]); i++) {
+            wchar_t en[16] = L"PrevPol0E", vn[16] = L"PrevPol0V";
+            en[7] = (wchar_t)(L'0' + i);
+            vn[7] = (wchar_t)(L'0' + i);
+            uint32_t already = 0;
+            if (!reg_dword(HKEY_LOCAL_MACHINE, kLyKey, en, &already)) {
+                uint32_t orig = 0;
+                bool existed = reg_dword(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name, &orig);
+                reg_set_dword(HKEY_LOCAL_MACHINE, kLyKey, en, existed ? 1u : 0u);
+                if (existed) reg_set_dword(HKEY_LOCAL_MACHINE, kLyKey, vn, orig);
+            }
             reg_set_dword(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name, kShellPolicies[i].val);
         }
         const wchar_t *a1[] = { L"config", L"WSearch", L"start=", L"disabled" };
@@ -83,7 +93,18 @@ int helper_shell_policy(int argc, wchar_t **argv) {
         run_quiet(L"taskkill.exe", a3, 5);
     } else {
         for (size_t i = 0; i < sizeof(kShellPolicies) / sizeof(kShellPolicies[0]); i++) {
-            reg_del_value(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name);
+            wchar_t en[16] = L"PrevPol0E", vn[16] = L"PrevPol0V";
+            en[7] = (wchar_t)(L'0' + i);
+            vn[7] = (wchar_t)(L'0' + i);
+            uint32_t existed = 0, orig = 0;
+            if (reg_dword(HKEY_LOCAL_MACHINE, kLyKey, en, &existed) && existed == 1u &&
+                reg_dword(HKEY_LOCAL_MACHINE, kLyKey, vn, &orig)) {
+                reg_set_dword(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name, orig);
+            } else {
+                reg_del_value(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name);
+            }
+            reg_del_value(HKEY_LOCAL_MACHINE, kLyKey, en);
+            reg_del_value(HKEY_LOCAL_MACHINE, kLyKey, vn);
         }
         uint32_t prev_s = 2, prev_d = 1;
         if (reg_dword(HKEY_LOCAL_MACHINE, kLyKey, L"PrevWSearchStart", &prev_s)) {
@@ -297,6 +318,10 @@ void format_hk_display(const char *raw, char *buf, size_t cap) {
     if (buf[0] == 0) { size_t p0 = 0; append_tok(buf, cap, &p0, "None"); }
 }
 
+static bool is_fn_vk(uint32_t vk) {
+    return vk >= 0x70u && vk <= 0x87u;
+}
+
 bool parse_hotkey(const char *s, uint32_t *mods_out, uint32_t *vk_out, char *label_buf, size_t label_cap) {
     uint32_t mods = 0, vk = 0;
     if (label_buf && label_cap > 0) label_buf[0] = 0;
@@ -326,6 +351,7 @@ bool parse_hotkey(const char *s, uint32_t *mods_out, uint32_t *vk_out, char *lab
     }
 
     if (vk == 0 && mods != HK_MOD_WIN) return false;
+    if (vk != 0 && (mods & (HK_MOD_ALT | HK_MOD_CTRL | HK_MOD_WIN)) == 0 && !is_fn_vk(vk)) return false;
     *mods_out = mods;
     *vk_out = vk;
     if (label_buf && label_cap > 0) {
@@ -471,6 +497,7 @@ bool parse_keybind(const char *s, Keybind *kb_out) {
         p = plus + 1;
     }
     if (vk == 0) return false;
+    if ((mods & (MOD_BIT_ALT | MOD_BIT_CTRL)) == 0 && !is_fn_vk(vk)) return false;
     kb_out->mods = mods;
     kb_out->vk = vk;
     return true;

@@ -571,6 +571,14 @@ static ResultItem make_item_w(ItemKind kind, const uint16_t *title, size_t tlen,
     return it;
 }
 
+static size_t utf8_cp_count(const uint8_t *s, size_t len) {
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        if ((s[i] & 0xC0u) != 0x80u) n++;
+    }
+    return n;
+}
+
 static const char *strip_http_pfx(const char *s, size_t len, size_t *out_len) {
     if (len >= 8 && strncmp(s, "https://", 8) == 0) { *out_len = len - 8; return s + 8; }
     if (len >= 7 && strncmp(s, "http://", 7) == 0) { *out_len = len - 7; return s + 7; }
@@ -739,8 +747,10 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
         }
     }
 
+    size_t q_chars = utf8_cp_count(q8, q8_len);
+
     ResultList cmds = {0};
-    if (q8_len >= 2) {
+    if (q_chars >= 2) {
         bool apps_boosted = false;
         for (size_t i = 0; i < cx->cfg->n_commands; i++) {
             const CustomCmd *c = &cx->cfg->commands[i];
@@ -786,8 +796,8 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
     size_t file_cap = max_rows <= MAX_ROWS ? 6 : (max_rows * 6 + MAX_ROWS - 1) / MAX_ROWS;
 
     ResultList files = {0};
-    if (cx->files && q8_len >= 2) {
-        int32_t min_s = q8_len < 3 ? 7001 : 4000;
+    if (cx->files && q_chars >= 2) {
+        int32_t min_s = q_chars < 3 ? 7001 : 4000;
         uint16_t today = today_days();
         uint32_t qmask = fi_char_mask(q8, q8_len);
         FileHit hits[TOP_K];

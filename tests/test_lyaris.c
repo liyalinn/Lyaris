@@ -95,11 +95,23 @@ static void test_parse_hotkey_variants(void) {
     CHECK(m == HK_MOD_ALT && vk == VK_SPACE && strcmp(lbl, "Alt+Space") == 0);
     CHECK(parse_hotkey("ctrl+shift+f12", &m, &vk, lbl, sizeof(lbl)));
     CHECK(m == (HK_MOD_CTRL | HK_MOD_SHIFT) && vk == VK_F12 && strcmp(lbl, "Ctrl+Shift+F12") == 0);
+    CHECK(parse_hotkey("f12", &m, &vk, lbl, sizeof(lbl)));
+    CHECK(m == 0 && vk == VK_F12);
+    CHECK(parse_hotkey("shift+f5", &m, &vk, lbl, sizeof(lbl)));
+    CHECK(m == HK_MOD_SHIFT && vk == VK_F5);
+    CHECK(!parse_hotkey("space", &m, &vk, lbl, sizeof(lbl)));
+    CHECK(!parse_hotkey("a", &m, &vk, lbl, sizeof(lbl)));
+    CHECK(!parse_hotkey("shift+a", &m, &vk, lbl, sizeof(lbl)));
     CHECK(!parse_hotkey("nonsense_key", &m, &vk, lbl, sizeof(lbl)));
 
     Keybind kb = {0};
     CHECK(parse_keybind("ctrl+shift+enter", &kb));
     CHECK(kb.mods == (MOD_BIT_CTRL | MOD_BIT_SHIFT) && kb.vk == VK_RETURN);
+    CHECK(parse_keybind("f2", &kb) && kb.mods == 0 && kb.vk == VK_F2);
+    CHECK(parse_keybind("shift+f2", &kb) && kb.mods == MOD_BIT_SHIFT && kb.vk == VK_F2);
+    CHECK(!parse_keybind("f", &kb));
+    CHECK(!parse_keybind("space", &kb));
+    CHECK(!parse_keybind("shift+f", &kb));
     CHECK(parse_keybind("none", &kb));
     CHECK(kb.vk == 0);
 }
@@ -633,6 +645,30 @@ static void test_web_search_url_and_fav_compact(void) {
     const char *ini2 = "[general]\nweb_search_url =\n";
     config_parse(&c, ini2, strlen(ini2));
     CHECK(strcmp(c.web_search_url, DEFAULT_WEB_SEARCH_URL) == 0);
+
+    History hist = {0};
+    FileIndex fi = {0};
+    wchar_t *roots[1] = { (wchar_t *)L"C:\\Docs" };
+    size_t rlens[1] = { 7 };
+    fi.roots = roots;
+    fi.root_lens = rlens;
+    fi.n_roots = 1;
+    const char *cjk_name = "\xE4\xB8\xAD\xE6\x96\x87\xE7\xAC\x94\xE8\xAE\xB0.txt";
+    bb_push_str(&fi.names, cjk_name);
+    FileEntry ent = { 0, 0x80000000u, (uint16_t)strlen(cjk_name), 0, fi_char_mask((const uint8_t *)cjk_name, strlen(cjk_name)) };
+    fi.entries = &ent;
+    fi.n_entries = 1;
+    SearchCtx cx = { NULL, &fi, &hist, &favs, &c, 0 };
+    ResultList rl = {0};
+    const uint16_t one_cjk[2] = { 0x4E2D, 0 };
+    search_run(one_cjk, 1, &cx, &rl);
+    CHECK(rl.len == 0);
+    const uint16_t two_cjk[3] = { 0x4E2D, 0x6587, 0 };
+    search_run(two_cjk, 2, &cx, &rl);
+    CHECK(rl.len == 1);
+    result_list_free(&rl);
+    bb_free(&fi.names);
+    history_free(&hist);
 
     favorites_free(&favs);
     config_free(&c);

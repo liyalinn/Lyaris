@@ -3,17 +3,23 @@
 #include <string.h>
 
 #define VK_NOOP 0xE8u
+#define WM_HK_RELEASE_SOLO (WM_APP + 1)
+#define WM_HK_TAP_NOOP     (WM_APP + 2)
 
 static volatile LONG_PTR g_hk_target = 0;
 static OpenHotkey g_ll_hks[MAX_HOTKEYS];
 static volatile LONG g_n_ll_hks = 0;
 static volatile LONG g_ll_held_vk = 0;
+static volatile LONG g_ll_held_time = 0;
 static volatile LONG g_solo_win_vk = 0;
 static volatile LONG g_solo_win_dirty = 0;
 static volatile LONG g_hook_tid = 0;
 static HANDLE g_hook_thread = NULL;
 
 static inline bool hk_down(int vk) { return GetAsyncKeyState(vk) < 0; }
+static inline bool hk_mouse_down(void) {
+    return hk_down(VK_LBUTTON) || hk_down(VK_RBUTTON) || hk_down(VK_MBUTTON);
+}
 
 void hotkey_tap_noop(void) {
     INPUT inputs[2];
@@ -48,6 +54,10 @@ static LRESULT CALLBACK hk_ll_proc(int code, WPARAM wp, LPARAM lp) {
             bool is_down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
             bool is_up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
 
+            if (is_up && (k->vkCode == VK_LWIN || k->vkCode == VK_RWIN)) {
+                InterlockedExchange(&g_ll_held_vk, 0);
+            }
+
             bool has_solo = false;
             bool matches_solo = false;
             for (LONG i = 0; i < n; i++) {
@@ -63,8 +73,14 @@ static LRESULT CALLBACK hk_ll_proc(int code, WPARAM wp, LPARAM lp) {
             if (has_solo) {
                 if (is_down) {
                     if (matches_solo) {
-                        if (InterlockedCompareExchange(&g_solo_win_vk, 0, 0) == 0) {
-                            if (!hk_down(VK_MENU) && !hk_down(VK_CONTROL) && !hk_down(VK_SHIFT)) {
+                        LONG active = InterlockedCompareExchange(&g_solo_win_vk, 0, 0);
+                        if (active != 0 && !hk_down((int)active)) {
+                            InterlockedExchange(&g_solo_win_vk, 0);
+                            InterlockedExchange(&g_solo_win_dirty, 0);
+                            active = 0;
+                        }
+                        if (active == 0) {
+                            if (!hk_down(VK_MENU) && !hk_down(VK_CONTROL) && !hk_down(VK_SHIFT) && !hk_mouse_down()) {
                                 InterlockedExchange(&g_solo_win_dirty, 0);
                                 InterlockedExchange(&g_solo_win_vk, (LONG)k->vkCode);
                             }
@@ -76,9 +92,9 @@ static LRESULT CALLBACK hk_ll_proc(int code, WPARAM wp, LPARAM lp) {
                     LONG active = InterlockedCompareExchange(&g_solo_win_vk, 0, 0);
                     if (active != 0 && k->vkCode == (DWORD)active) {
                         InterlockedExchange(&g_solo_win_vk, 0);
-                        if (InterlockedExchange(&g_solo_win_dirty, 0) == 0) {
-                            release_solo_win((uint16_t)active);
-                            PostMessageW((HWND)g_hk_target, WM_HOTKEY, 1, 0);
+                        if (InterlockedExchange(&g_solo_win_dirty, 0) == 0 && !hk_mouse_down()) {
+                            DWORD tid = (DWORD)InterlockedCompareExchange(&g_hook_tid, 0, 0);
+                            if (tid) PostThreadMessageW(tid, WM_HK_RELEASE_SOLO, (WPARAM)active, 0);
                             return 1;
                         }
                     }
@@ -100,10 +116,16 @@ static LRESULT CALLBACK hk_ll_proc(int code, WPARAM wp, LPARAM lp) {
                                         (hk_down(VK_SHIFT) ? HK_MOD_SHIFT : 0u) |
                                         ((hk_down(VK_LWIN) || hk_down(VK_RWIN)) ? HK_MOD_WIN : 0u);
                         if (have == w) {
-                            if (InterlockedCompareExchange(&g_ll_held_vk, (LONG)v, 0) == 0) {
-                                hotkey_tap_noop();
-                                PostMessageW((HWND)g_hk_target, WM_HOTKEY, 1, 0);
+                            LONG prev = InterlockedCompareExchange(&g_ll_held_vk, 0, 0);
+                            DWORD prev_t = (DWORD)InterlockedCompareExchange(&g_ll_held_time, 0, 0);
+                            if (prev == (LONG)v && (k->time - prev_t) <= 1200u) {
+                                InterlockedExchange(&g_ll_held_time, (LONG)k->time);
+                                return 1;
                             }
+                            InterlockedExchange(&g_ll_held_vk, (LONG)v);
+                            InterlockedExchange(&g_ll_held_time, (LONG)k->time);
+                            DWORD tid = (DWORD)InterlockedCompareExchange(&g_hook_tid, 0, 0);
+                            if (tid) PostThreadMessageW(tid, WM_HK_TAP_NOOP, 0, 0);
                             return 1;
                         }
                     }
@@ -131,7 +153,15 @@ static DWORD WINAPI hk_thread_proc(LPVOID p) {
         return 0;
     }
     MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {}
+    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (msg.message == WM_HK_RELEASE_SOLO) {
+            release_solo_win((uint16_t)msg.wParam);
+            PostMessageW((HWND)g_hk_target, WM_HOTKEY, 1, 0);
+        } else if (msg.message == WM_HK_TAP_NOOP) {
+            hotkey_tap_noop();
+            PostMessageW((HWND)g_hk_target, WM_HOTKEY, 1, 0);
+        }
+    }
     UnhookWindowsHookEx(hook);
     InterlockedCompareExchange(&g_hook_tid, 0, (LONG)tid);
     return 0;

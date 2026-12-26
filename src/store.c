@@ -118,6 +118,7 @@ AppsCache *apps_cache_open(const wchar_t *path) {
 
     if (n_apps > 0) {
         ac->apps = (AppItem *)malloc(n_apps * sizeof(AppItem));
+        if (!ac->apps) { apps_cache_free(ac); return NULL; }
         bb_reserve(&ac->names8, (size_t)n_apps * 20);
         for (uint32_t i = 0; i < n_apps; i++) {
             size_t o = 32 + (size_t)i * 20;
@@ -139,6 +140,7 @@ AppsCache *apps_cache_open(const wchar_t *path) {
 
     if (n_exts > 0) {
         ac->exts = (ExtIconEntry *)malloc(n_exts * sizeof(ExtIconEntry));
+        if (!ac->exts) { apps_cache_free(ac); return NULL; }
         size_t out_n = 0;
         for (uint32_t i = 0; i < n_exts; i++) {
             size_t o = 32 + (size_t)n_apps * 20 + (size_t)i * 12;
@@ -1013,8 +1015,11 @@ void history_load(History *h) {
                     if (parse_u64(cbuf, &cnt64) && parse_u64(tbuf, &ts) && cnt64 > 0) {
                         uint32_t cnt = cnt64 > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)cnt64;
                         if (h->n_recs == h->cap_recs) {
-                            h->cap_recs = h->cap_recs ? h->cap_recs * 2 : 32;
-                            h->recs = (HistRec *)realloc(h->recs, h->cap_recs * sizeof(HistRec));
+                            size_t nc = h->cap_recs ? h->cap_recs * 2 : 32;
+                            HistRec *nr = (HistRec *)realloc(h->recs, nc * sizeof(HistRec));
+                            if (!nr) break;
+                            h->recs = nr;
+                            h->cap_recs = nc;
                         }
                         uint32_t off = (uint32_t)h->pool.len;
                         bb_push_bytes(&h->pool, t2 + 1, kl);
