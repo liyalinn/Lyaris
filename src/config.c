@@ -15,8 +15,13 @@ static const ShellPolicyEntry kShellPolicies[] = {
     { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\StartMenu", L"PrelaunchOverride", 0 },
     { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\Windows Search", L"DisableSearch", 1 },
     { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Search", L"DisableSearch", 1 },
-    { HKEY_CURRENT_USER,  L"Software\\Microsoft\\Windows\\CurrentVersion\\Search", L"DisableSearch", 1 },
 };
+
+void apply_user_search_policy(bool disable) {
+    static const wchar_t *const kCuSearch = L"Software\\Microsoft\\Windows\\CurrentVersion\\Search";
+    if (disable) reg_set_dword(HKEY_CURRENT_USER, kCuSearch, L"DisableSearch", 1);
+    else reg_del_value(HKEY_CURRENT_USER, kCuSearch, L"DisableSearch");
+}
 
 bool shell_policy_matches(bool disable) {
     uint32_t ws = 0;
@@ -55,16 +60,16 @@ bool shell_policy_any_set(void) {
 
 int helper_shell_policy(int argc, wchar_t **argv) {
     static const wchar_t *const kWsKey = L"SYSTEM\\CurrentControlSet\\Services\\WSearch";
-    static const wchar_t *const kLyKey = L"Software\\Lyaris";
+    static const wchar_t *const kLyKey = L"SOFTWARE\\Lyaris";
     bool disable = !(argc > 1 && _wcsicmp(argv[1], L"off") == 0);
     if (disable) {
         uint32_t saved = 0;
-        if (!reg_dword(HKEY_CURRENT_USER, kLyKey, L"PrevWSearchStart", &saved)) {
+        if (!reg_dword(HKEY_LOCAL_MACHINE, kLyKey, L"PrevWSearchStart", &saved)) {
             uint32_t cur_s = 2, cur_d = 0;
             if (reg_dword(HKEY_LOCAL_MACHINE, kWsKey, L"Start", &cur_s)) {
                 reg_dword(HKEY_LOCAL_MACHINE, kWsKey, L"DelayedAutostart", &cur_d);
-                reg_set_dword(HKEY_CURRENT_USER, kLyKey, L"PrevWSearchStart", cur_s);
-                reg_set_dword(HKEY_CURRENT_USER, kLyKey, L"PrevWSearchDelayed", cur_d);
+                reg_set_dword(HKEY_LOCAL_MACHINE, kLyKey, L"PrevWSearchStart", cur_s);
+                reg_set_dword(HKEY_LOCAL_MACHINE, kLyKey, L"PrevWSearchDelayed", cur_d);
             }
         }
         for (size_t i = 0; i < sizeof(kShellPolicies) / sizeof(kShellPolicies[0]); i++) {
@@ -81,9 +86,12 @@ int helper_shell_policy(int argc, wchar_t **argv) {
             reg_del_value(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name);
         }
         uint32_t prev_s = 2, prev_d = 1;
-        if (reg_dword(HKEY_CURRENT_USER, kLyKey, L"PrevWSearchStart", &prev_s)) {
+        if (reg_dword(HKEY_LOCAL_MACHINE, kLyKey, L"PrevWSearchStart", &prev_s)) {
             prev_d = 0;
-            reg_dword(HKEY_CURRENT_USER, kLyKey, L"PrevWSearchDelayed", &prev_d);
+            reg_dword(HKEY_LOCAL_MACHINE, kLyKey, L"PrevWSearchDelayed", &prev_d);
+        } else if (reg_dword(HKEY_CURRENT_USER, L"Software\\Lyaris", L"PrevWSearchStart", &prev_s)) {
+            prev_d = 0;
+            reg_dword(HKEY_CURRENT_USER, L"Software\\Lyaris", L"PrevWSearchDelayed", &prev_d);
         }
         if (prev_s != 4) {
             const wchar_t *mode = prev_s == 3 ? L"demand" : (prev_d ? L"delayed-auto" : L"auto");
@@ -94,9 +102,10 @@ int helper_shell_policy(int argc, wchar_t **argv) {
                 run_quiet(L"sc.exe", a2, 2);
             }
         }
-        reg_del_value(HKEY_CURRENT_USER, kLyKey, L"PrevWSearchStart");
-        reg_del_value(HKEY_CURRENT_USER, kLyKey, L"PrevWSearchDelayed");
-        RegDeleteKeyW(HKEY_CURRENT_USER, kLyKey);
+        reg_del_value(HKEY_LOCAL_MACHINE, kLyKey, L"PrevWSearchStart");
+        reg_del_value(HKEY_LOCAL_MACHINE, kLyKey, L"PrevWSearchDelayed");
+        RegDeleteKeyW(HKEY_LOCAL_MACHINE, kLyKey);
+        RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Lyaris");
     }
     return 0;
 }
@@ -232,15 +241,14 @@ void format_mods_raw(uint8_t mods, char *buf, size_t cap) {
     if (mods & MOD_BIT_SHIFT) append_tok(buf, cap, &pos, "shift");
 }
 
-void format_hk_display(const char *raw, char *buf, size_t cap) {
+static void format_hk_one_display(const char *raw, size_t rlen_all, char *buf, size_t cap) {
     if (cap == 0) return;
     buf[0] = 0;
-    if (!raw || !*raw) { size_t p = 0; append_tok(buf, cap, &p, "None"); return; }
     size_t pos = 0;
-    const char *p = raw;
-    while (*p) {
-        const char *plus = strchr(p, '+');
-        size_t rlen = plus ? (size_t)(plus - p) : strlen(p);
+    const char *p = raw, *end = raw + rlen_all;
+    while (p < end) {
+        const char *plus = (const char *)memchr(p, '+', (size_t)(end - p));
+        size_t rlen = plus ? (size_t)(plus - p) : (size_t)(end - p);
         size_t tlen = 0;
         const char *tok = trim_ascii_slice(p, rlen, &tlen);
         if (tlen > 0) {
@@ -259,6 +267,34 @@ void format_hk_display(const char *raw, char *buf, size_t cap) {
         if (!plus) break;
         p = plus + 1;
     }
+}
+
+void format_hk_display(const char *raw, char *buf, size_t cap) {
+    if (cap == 0) return;
+    buf[0] = 0;
+    if (!raw || !*raw) { size_t p = 0; append_tok(buf, cap, &p, "None"); return; }
+    size_t pos = 0;
+    const char *p = raw;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t slen = comma ? (size_t)(comma - p) : strlen(p);
+        size_t tlen = 0;
+        const char *seg = trim_ascii_slice(p, slen, &tlen);
+        if (tlen > 0) {
+            char one[64];
+            format_hk_one_display(seg, tlen, one, sizeof(one));
+            if (one[0]) {
+                if (pos > 0 && pos + 2 < cap) { buf[pos++] = ','; buf[pos++] = ' '; }
+                size_t ol = strlen(one);
+                if (pos + ol >= cap) ol = cap - 1 - pos;
+                if (ol > 0) { memcpy(buf + pos, one, ol); pos += ol; }
+                buf[pos] = 0;
+            }
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    if (buf[0] == 0) { size_t p0 = 0; append_tok(buf, cap, &p0, "None"); }
 }
 
 bool parse_hotkey(const char *s, uint32_t *mods_out, uint32_t *vk_out, char *label_buf, size_t label_cap) {
@@ -301,6 +337,47 @@ bool parse_hotkey(const char *s, uint32_t *mods_out, uint32_t *vk_out, char *lab
     return true;
 }
 
+bool parse_hotkey_list(const char *s, OpenHotkey *out, uint8_t *n_out, char *label_buf, size_t label_cap) {
+    uint8_t count = 0;
+    if (label_buf && label_cap > 0) label_buf[0] = 0;
+    size_t lpos = 0;
+    const char *p = s;
+    while (p && *p) {
+        const char *comma = strchr(p, ',');
+        size_t slen = comma ? (size_t)(comma - p) : strlen(p);
+        size_t tlen = 0;
+        const char *seg = trim_ascii_slice(p, slen, &tlen);
+        if (tlen > 0) {
+            char one[64];
+            if (tlen >= sizeof(one)) return false;
+            memcpy(one, seg, tlen);
+            one[tlen] = 0;
+            uint32_t m = 0, vk = 0;
+            char olbl[64];
+            if (!parse_hotkey(one, &m, &vk, olbl, sizeof(olbl))) return false;
+            bool dup = false;
+            for (uint8_t i = 0; i < count; i++) {
+                if (out[i].mods == m && out[i].vk == vk) { dup = true; break; }
+            }
+            if (!dup && count < MAX_HOTKEYS) {
+                out[count++] = (OpenHotkey){ m, vk };
+                if (label_buf && label_cap > 0 && olbl[0]) {
+                    if (lpos > 0 && lpos + 2 < label_cap) { label_buf[lpos++] = ','; label_buf[lpos++] = ' '; }
+                    size_t ol = strlen(olbl);
+                    if (lpos + ol >= label_cap) ol = label_cap - 1 - lpos;
+                    if (ol > 0) { memcpy(label_buf + lpos, olbl, ol); lpos += ol; }
+                    label_buf[lpos] = 0;
+                }
+            }
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    if (count == 0) return false;
+    *n_out = count;
+    return true;
+}
+
 bool parse_mods(const char *s, uint8_t *mods_out) {
     size_t slen = 0;
     const char *ts = trim_ascii_slice(s, strlen(s), &slen);
@@ -325,6 +402,41 @@ bool parse_mods(const char *s, uint8_t *mods_out) {
     }
     if (mods == 0) return false;
     *mods_out = mods;
+    return true;
+}
+
+bool parse_mods_list(const char *s, uint8_t *out, uint8_t *n_out) {
+    size_t alen = 0;
+    const char *ts = trim_ascii_slice(s ? s : "", s ? strlen(s) : 0, &alen);
+    char low[64];
+    if (alen < sizeof(low)) {
+        ascii_lower_copy(low, ts, alen);
+        if (is_none_token(low)) { *n_out = 0; return true; }
+    }
+    uint8_t count = 0;
+    const char *p = s;
+    while (p && *p) {
+        const char *comma = strchr(p, ',');
+        size_t slen = comma ? (size_t)(comma - p) : strlen(p);
+        size_t tlen = 0;
+        const char *seg = trim_ascii_slice(p, slen, &tlen);
+        if (tlen > 0) {
+            char one[64];
+            if (tlen >= sizeof(one)) return false;
+            memcpy(one, seg, tlen);
+            one[tlen] = 0;
+            uint8_t m = 0;
+            if (!parse_mods(one, &m)) return false;
+            if (m != 0) {
+                bool dup = false;
+                for (uint8_t i = 0; i < count; i++) if (out[i] == m) { dup = true; break; }
+                if (!dup && count < MAX_HOTKEYS) out[count++] = m;
+            }
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
+    *n_out = count;
     return true;
 }
 
@@ -361,6 +473,42 @@ bool parse_keybind(const char *s, Keybind *kb_out) {
     if (vk == 0) return false;
     kb_out->mods = mods;
     kb_out->vk = vk;
+    return true;
+}
+
+bool parse_keybind_list(const char *s, KeybindList *kl_out) {
+    memset(kl_out, 0, sizeof(*kl_out));
+    size_t alen = 0;
+    const char *ts = trim_ascii_slice(s ? s : "", s ? strlen(s) : 0, &alen);
+    char low[64];
+    if (alen < sizeof(low)) {
+        ascii_lower_copy(low, ts, alen);
+        if (is_none_token(low)) return true;
+    }
+    const char *p = s;
+    while (p && *p) {
+        const char *comma = strchr(p, ',');
+        size_t slen = comma ? (size_t)(comma - p) : strlen(p);
+        size_t tlen = 0;
+        const char *seg = trim_ascii_slice(p, slen, &tlen);
+        if (tlen > 0) {
+            char one[64];
+            if (tlen >= sizeof(one)) return false;
+            memcpy(one, seg, tlen);
+            one[tlen] = 0;
+            Keybind kb = {0};
+            if (!parse_keybind(one, &kb)) return false;
+            if (kb.vk != 0) {
+                bool dup = false;
+                for (uint8_t i = 0; i < kl_out->count; i++) {
+                    if (kl_out->items[i].mods == kb.mods && kl_out->items[i].vk == kb.vk) { dup = true; break; }
+                }
+                if (!dup && kl_out->count < MAX_HOTKEYS) kl_out->items[kl_out->count++] = kb;
+            }
+        }
+        if (!comma) break;
+        p = comma + 1;
+    }
     return true;
 }
 
@@ -500,33 +648,42 @@ static void config_push_hidden_pair(Config *c, const char *title, size_t tlen, c
     c->n_hidden++;
 }
 
+static KeybindList kl_one(uint8_t mods, uint16_t vk) {
+    KeybindList kl;
+    memset(&kl, 0, sizeof(kl));
+    kl.items[0] = (Keybind){ mods, vk };
+    kl.count = 1;
+    return kl;
+}
+
 void config_init_default(Config *c) {
     memset(c, 0, sizeof(*c));
     c->hotkey_raw = xstrdup("alt+space");
-    c->hotkey_mods = HK_MOD_ALT;
-    c->hotkey_vk = 0x20;
+    c->open_hks[0] = (OpenHotkey){ HK_MOD_ALT, 0x20 };
+    c->n_open_hks = 1;
     c->hotkey_label = xstrdup("Alt+Space");
 
     c->hk_favorite_raw = xstrdup("ctrl+f");
-    c->hk_favorite = (Keybind){ MOD_BIT_CTRL, 'F' };
+    c->hk_favorite = kl_one(MOD_BIT_CTRL, 'F');
     c->hk_hide_raw = xstrdup("ctrl+h");
-    c->hk_hide = (Keybind){ MOD_BIT_CTRL, 'H' };
+    c->hk_hide = kl_one(MOD_BIT_CTRL, 'H');
     c->hk_explorer_raw = xstrdup("ctrl+e");
-    c->hk_explorer = (Keybind){ MOD_BIT_CTRL, 'E' };
+    c->hk_explorer = kl_one(MOD_BIT_CTRL, 'E');
     c->hk_web_search_raw = xstrdup("ctrl+s");
-    c->hk_web_search = (Keybind){ MOD_BIT_CTRL, 'S' };
+    c->hk_web_search = kl_one(MOD_BIT_CTRL, 'S');
     c->hk_admin_raw = xstrdup("ctrl+shift+enter");
-    c->hk_admin = (Keybind){ MOD_BIT_CTRL | MOD_BIT_SHIFT, 0x0D };
+    c->hk_admin = kl_one(MOD_BIT_CTRL | MOD_BIT_SHIFT, 0x0D);
     c->hk_quick_raw = xstrdup("alt");
-    c->hk_quick_mods = MOD_BIT_ALT;
+    c->hk_quick_mods[0] = MOD_BIT_ALT;
+    c->n_quick_mods = 1;
     c->hk_new_raw = xstrdup("ctrl+n");
-    c->hk_new = (Keybind){ MOD_BIT_CTRL, 'N' };
+    c->hk_new = kl_one(MOD_BIT_CTRL, 'N');
     c->hk_delete_raw = xstrdup("ctrl+x");
-    c->hk_delete = (Keybind){ MOD_BIT_CTRL, 'X' };
+    c->hk_delete = kl_one(MOD_BIT_CTRL, 'X');
     c->hk_back_raw = xstrdup("ctrl+b");
-    c->hk_back = (Keybind){ MOD_BIT_CTRL, 'B' };
+    c->hk_back = kl_one(MOD_BIT_CTRL, 'B');
     c->hk_default_raw = xstrdup("ctrl+d");
-    c->hk_default = (Keybind){ MOD_BIT_CTRL, 'D' };
+    c->hk_default = kl_one(MOD_BIT_CTRL, 'D');
 
     c->start_at_login = false;
     c->disable_windows_start = false;
@@ -753,44 +910,27 @@ void config_parse(Config *c, const char *text, size_t len) {
         if (!val) continue;
 
         if (strcmp(key, "open") == 0 || strcmp(key, "hotkey") == 0) {
-            uint32_t m, vk;
-            char lbl[64];
-            if (parse_hotkey(val, &m, &vk, lbl, sizeof(lbl))) {
-                replace_str(&c->hotkey_raw, val, vlen);
-                c->hotkey_mods = m;
-                c->hotkey_vk = vk;
-                replace_str(&c->hotkey_label, lbl, strlen(lbl));
-            }
+            config_set_hotkey(c, val);
         } else if (strcmp(key, "favorite") == 0) {
-            Keybind kb;
-            if (parse_keybind(val, &kb)) { replace_str(&c->hk_favorite_raw, val, vlen); c->hk_favorite = kb; }
+            config_set_keybind(&c->hk_favorite_raw, &c->hk_favorite, val);
         } else if (strcmp(key, "hide") == 0) {
-            Keybind kb;
-            if (parse_keybind(val, &kb)) { replace_str(&c->hk_hide_raw, val, vlen); c->hk_hide = kb; }
+            config_set_keybind(&c->hk_hide_raw, &c->hk_hide, val);
         } else if (strcmp(key, "open_explorer") == 0) {
-            Keybind kb;
-            if (parse_keybind(val, &kb)) { replace_str(&c->hk_explorer_raw, val, vlen); c->hk_explorer = kb; }
+            config_set_keybind(&c->hk_explorer_raw, &c->hk_explorer, val);
         } else if (strcmp(key, "web_search") == 0) {
-            Keybind kb;
-            if (parse_keybind(val, &kb)) { replace_str(&c->hk_web_search_raw, val, vlen); c->hk_web_search = kb; }
+            config_set_keybind(&c->hk_web_search_raw, &c->hk_web_search, val);
         } else if (strcmp(key, "run_as_admin") == 0) {
-            Keybind kb;
-            if (parse_keybind(val, &kb)) { replace_str(&c->hk_admin_raw, val, vlen); c->hk_admin = kb; }
+            config_set_keybind(&c->hk_admin_raw, &c->hk_admin, val);
         } else if (strcmp(key, "quick_launch") == 0) {
-            uint8_t m;
-            if (parse_mods(val, &m)) { replace_str(&c->hk_quick_raw, val, vlen); c->hk_quick_mods = m; }
+            config_set_quick_mods(c, val);
         } else if (strcmp(key, "new_item") == 0) {
-            Keybind kb;
-            if (parse_keybind(val, &kb)) { replace_str(&c->hk_new_raw, val, vlen); c->hk_new = kb; }
+            config_set_keybind(&c->hk_new_raw, &c->hk_new, val);
         } else if (strcmp(key, "delete_item") == 0) {
-            Keybind kb;
-            if (parse_keybind(val, &kb)) { replace_str(&c->hk_delete_raw, val, vlen); c->hk_delete = kb; }
+            config_set_keybind(&c->hk_delete_raw, &c->hk_delete, val);
         } else if (strcmp(key, "back") == 0) {
-            Keybind kb;
-            if (parse_keybind(val, &kb)) { replace_str(&c->hk_back_raw, val, vlen); c->hk_back = kb; }
+            config_set_keybind(&c->hk_back_raw, &c->hk_back, val);
         } else if (strcmp(key, "reset_default") == 0) {
-            Keybind kb;
-            if (parse_keybind(val, &kb)) { replace_str(&c->hk_default_raw, val, vlen); c->hk_default = kb; }
+            config_set_keybind(&c->hk_default_raw, &c->hk_default, val);
         } else if (strcmp(key, "backdrop") == 0) {
             if (ascii_ieq(val, "acrylic")) c->backdrop = BACKDROP_ACRYLIC;
             else if (ascii_ieq(val, "mica")) c->backdrop = BACKDROP_MICA;
@@ -1039,31 +1179,152 @@ bool config_add_hidden(Config *c, const uint16_t *title_w, size_t tlen, const ui
     return true;
 }
 
-bool config_set_hotkey(Config *c, const char *raw) {
-    uint32_t m = 0, vk = 0;
-    char lbl[64];
-    if (!parse_hotkey(raw, &m, &vk, lbl, sizeof(lbl))) return false;
-    replace_str(&c->hotkey_raw, raw, strlen(raw));
-    c->hotkey_mods = m;
-    c->hotkey_vk = vk;
+static void rebuild_hotkey_strings(Config *c) {
+    ByteBuf raw = {0};
+    char one[64];
+    for (uint8_t i = 0; i < c->n_open_hks; i++) {
+        if (format_hotkey_raw(c->open_hks[i].mods, c->open_hks[i].vk, one, sizeof(one))) {
+            if (raw.len > 0) bb_push_str(&raw, ", ");
+            bb_push_str(&raw, one);
+        }
+    }
+    const char *rs = raw.data ? (const char *)raw.data : "";
+    replace_str(&c->hotkey_raw, rs, raw.len);
+    char lbl[128];
+    format_hk_display(rs, lbl, sizeof(lbl));
     replace_str(&c->hotkey_label, lbl, strlen(lbl));
+    bb_free(&raw);
+}
+
+static void rebuild_keybind_string(char **raw_slot, const KeybindList *kl) {
+    if (kl->count == 0) { replace_str(raw_slot, "none", 4); return; }
+    ByteBuf raw = {0};
+    char one[64];
+    for (uint8_t i = 0; i < kl->count; i++) {
+        if (format_keybind_raw(kl->items[i].mods, kl->items[i].vk, one, sizeof(one))) {
+            if (raw.len > 0) bb_push_str(&raw, ", ");
+            bb_push_str(&raw, one);
+        }
+    }
+    replace_str(raw_slot, raw.data ? (const char *)raw.data : "none", raw.len ? raw.len : 4);
+    bb_free(&raw);
+}
+
+static void rebuild_quick_string(Config *c) {
+    if (c->n_quick_mods == 0) { replace_str(&c->hk_quick_raw, "none", 4); return; }
+    ByteBuf raw = {0};
+    char one[32];
+    for (uint8_t i = 0; i < c->n_quick_mods; i++) {
+        format_mods_raw(c->hk_quick_mods[i], one, sizeof(one));
+        if (raw.len > 0) bb_push_str(&raw, ", ");
+        bb_push_str(&raw, one);
+    }
+    replace_str(&c->hk_quick_raw, raw.data ? (const char *)raw.data : "none", raw.len ? raw.len : 4);
+    bb_free(&raw);
+}
+
+bool config_set_hotkey(Config *c, const char *raw) {
+    OpenHotkey hks[MAX_HOTKEYS];
+    uint8_t n = 0;
+    char lbl[128];
+    if (!parse_hotkey_list(raw, hks, &n, lbl, sizeof(lbl))) return false;
+    memcpy(c->open_hks, hks, n * sizeof(OpenHotkey));
+    c->n_open_hks = n;
+    rebuild_hotkey_strings(c);
     return true;
 }
 
-bool config_set_keybind(char **raw_slot, Keybind *kb_slot, const char *raw) {
+bool config_add_hotkey(Config *c, const char *single_raw) {
+    uint32_t m = 0, vk = 0;
+    if (!parse_hotkey(single_raw, &m, &vk, NULL, 0)) return false;
+    for (uint8_t i = 0; i < c->n_open_hks; i++) {
+        if (c->open_hks[i].mods == m && c->open_hks[i].vk == vk) return true;
+    }
+    if (c->n_open_hks >= MAX_HOTKEYS) return false;
+    c->open_hks[c->n_open_hks++] = (OpenHotkey){ m, vk };
+    rebuild_hotkey_strings(c);
+    return true;
+}
+
+bool config_pop_hotkey(Config *c) {
+    if (c->n_open_hks <= 1) return false;
+    c->n_open_hks--;
+    rebuild_hotkey_strings(c);
+    return true;
+}
+
+bool config_set_keybind(char **raw_slot, KeybindList *kl_slot, const char *raw) {
+    KeybindList kl = {0};
+    if (!parse_keybind_list(raw, &kl)) return false;
+    *kl_slot = kl;
+    rebuild_keybind_string(raw_slot, kl_slot);
+    return true;
+}
+
+bool config_add_keybind(char **raw_slot, KeybindList *kl_slot, const char *single_raw) {
     Keybind kb = {0};
-    if (!parse_keybind(raw, &kb)) return false;
-    replace_str(raw_slot, raw, strlen(raw));
-    *kb_slot = kb;
+    if (!parse_keybind(single_raw, &kb)) return false;
+    if (kb.vk == 0) {
+        kl_slot->count = 0;
+        rebuild_keybind_string(raw_slot, kl_slot);
+        return true;
+    }
+    for (uint8_t i = 0; i < kl_slot->count; i++) {
+        if (kl_slot->items[i].mods == kb.mods && kl_slot->items[i].vk == kb.vk) return true;
+    }
+    if (kl_slot->count >= MAX_HOTKEYS) return false;
+    kl_slot->items[kl_slot->count++] = kb;
+    rebuild_keybind_string(raw_slot, kl_slot);
+    return true;
+}
+
+bool config_pop_keybind(char **raw_slot, KeybindList *kl_slot) {
+    if (kl_slot->count == 0) return false;
+    kl_slot->count--;
+    rebuild_keybind_string(raw_slot, kl_slot);
     return true;
 }
 
 bool config_set_quick_mods(Config *c, const char *raw) {
-    uint8_t m = 0;
-    if (!parse_mods(raw, &m)) return false;
-    replace_str(&c->hk_quick_raw, raw, strlen(raw));
-    c->hk_quick_mods = m;
+    uint8_t arr[MAX_HOTKEYS];
+    uint8_t n = 0;
+    if (!parse_mods_list(raw, arr, &n)) return false;
+    memcpy(c->hk_quick_mods, arr, n);
+    c->n_quick_mods = n;
+    rebuild_quick_string(c);
     return true;
+}
+
+bool config_add_quick_mods(Config *c, const char *single_raw) {
+    uint8_t m = 0;
+    if (!parse_mods(single_raw, &m)) return false;
+    if (m == 0) {
+        c->n_quick_mods = 0;
+        rebuild_quick_string(c);
+        return true;
+    }
+    for (uint8_t i = 0; i < c->n_quick_mods; i++) {
+        if (c->hk_quick_mods[i] == m) return true;
+    }
+    if (c->n_quick_mods >= MAX_HOTKEYS) return false;
+    c->hk_quick_mods[c->n_quick_mods++] = m;
+    rebuild_quick_string(c);
+    return true;
+}
+
+bool config_pop_quick_mods(Config *c) {
+    if (c->n_quick_mods == 0) return false;
+    c->n_quick_mods--;
+    rebuild_quick_string(c);
+    return true;
+}
+
+bool quick_mods_matches(const Config *c, uint8_t mods) {
+    if (mods == 0) return false;
+    for (uint8_t i = 0; i < c->n_quick_mods; i++) {
+        if (c->hk_quick_mods[i] == mods) return true;
+    }
+    return false;
 }
 
 void config_set_str(char **slot, const char *val) {

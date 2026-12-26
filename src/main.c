@@ -5,9 +5,9 @@
 #define VK_NOOP 0xE8u
 
 static volatile LONG_PTR g_hk_target = 0;
-static volatile LONG g_hk_mods = 0;
-static volatile LONG g_hk_vk = 0;
-static volatile LONG g_hk_held = 0;
+static OpenHotkey g_ll_hks[MAX_HOTKEYS];
+static volatile LONG g_n_ll_hks = 0;
+static volatile LONG g_ll_held_vk = 0;
 static volatile LONG g_solo_win_vk = 0;
 static volatile LONG g_solo_win_dirty = 0;
 static volatile LONG g_hook_tid = 0;
@@ -44,17 +44,25 @@ static LRESULT CALLBACK hk_ll_proc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION) {
         const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
         if ((k->flags & LLKHF_INJECTED) == 0) {
-            uint32_t want = (uint32_t)g_hk_mods;
-            uint32_t target_vk = (uint32_t)g_hk_vk;
+            LONG n = InterlockedCompareExchange(&g_n_ll_hks, 0, 0);
             bool is_down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
             bool is_up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
 
-            if (want == HK_MOD_WIN && (target_vk == 0 || target_vk == VK_LWIN || target_vk == VK_RWIN)) {
-                bool matches_win = (target_vk == 0)
-                    ? (k->vkCode == VK_LWIN || k->vkCode == VK_RWIN)
-                    : (k->vkCode == target_vk);
+            bool has_solo = false;
+            bool matches_solo = false;
+            for (LONG i = 0; i < n; i++) {
+                uint32_t w = g_ll_hks[i].mods, v = g_ll_hks[i].vk;
+                if (w == HK_MOD_WIN && (v == 0 || v == VK_LWIN || v == VK_RWIN)) {
+                    has_solo = true;
+                    if (v == 0 ? (k->vkCode == VK_LWIN || k->vkCode == VK_RWIN) : (k->vkCode == v)) {
+                        matches_solo = true;
+                    }
+                }
+            }
+
+            if (has_solo) {
                 if (is_down) {
-                    if (matches_win) {
+                    if (matches_solo) {
                         if (InterlockedCompareExchange(&g_solo_win_vk, 0, 0) == 0) {
                             if (!hk_down(VK_MENU) && !hk_down(VK_CONTROL) && !hk_down(VK_SHIFT)) {
                                 InterlockedExchange(&g_solo_win_dirty, 0);
@@ -75,24 +83,30 @@ static LRESULT CALLBACK hk_ll_proc(int code, WPARAM wp, LPARAM lp) {
                         }
                     }
                 }
-                return CallNextHookEx(NULL, code, wp, lp);
             }
 
-            if (k->vkCode == target_vk) {
-                if (is_down) {
-                    uint32_t have = (hk_down(VK_MENU) ? HK_MOD_ALT : 0u) |
-                                    (hk_down(VK_CONTROL) ? HK_MOD_CTRL : 0u) |
-                                    (hk_down(VK_SHIFT) ? HK_MOD_SHIFT : 0u) |
-                                    ((hk_down(VK_LWIN) || hk_down(VK_RWIN)) ? HK_MOD_WIN : 0u);
-                    if (have == want) {
-                        if (InterlockedExchange(&g_hk_held, 1) == 0) {
-                            hotkey_tap_noop();
-                            PostMessageW((HWND)g_hk_target, WM_HOTKEY, 1, 0);
-                        }
-                        return 1;
-                    }
-                } else if (InterlockedExchange(&g_hk_held, 0) != 0) {
+            if (is_up) {
+                LONG held = InterlockedCompareExchange(&g_ll_held_vk, 0, 0);
+                if (held != 0 && k->vkCode == (DWORD)held) {
+                    InterlockedExchange(&g_ll_held_vk, 0);
                     return 1;
+                }
+            } else if (is_down) {
+                for (LONG i = 0; i < n; i++) {
+                    uint32_t w = g_ll_hks[i].mods, v = g_ll_hks[i].vk;
+                    if (v != 0 && v != VK_LWIN && v != VK_RWIN && k->vkCode == v) {
+                        uint32_t have = (hk_down(VK_MENU) ? HK_MOD_ALT : 0u) |
+                                        (hk_down(VK_CONTROL) ? HK_MOD_CTRL : 0u) |
+                                        (hk_down(VK_SHIFT) ? HK_MOD_SHIFT : 0u) |
+                                        ((hk_down(VK_LWIN) || hk_down(VK_RWIN)) ? HK_MOD_WIN : 0u);
+                        if (have == w) {
+                            if (InterlockedCompareExchange(&g_ll_held_vk, (LONG)v, 0) == 0) {
+                                hotkey_tap_noop();
+                                PostMessageW((HWND)g_hk_target, WM_HOTKEY, 1, 0);
+                            }
+                            return 1;
+                        }
+                    }
                 }
             }
         }
@@ -124,7 +138,7 @@ static DWORD WINAPI hk_thread_proc(LPVOID p) {
 }
 
 void hotkey_uninstall(HWND hwnd) {
-    UnregisterHotKey(hwnd, 1);
+    for (int id = 1; id <= MAX_HOTKEYS; id++) UnregisterHotKey(hwnd, id);
     LONG tid = InterlockedExchange(&g_hook_tid, 0);
     if (tid != 0) PostThreadMessageW((DWORD)tid, WM_QUIT, 0, 0);
     if (g_hook_thread) {
@@ -132,32 +146,47 @@ void hotkey_uninstall(HWND hwnd) {
         CloseHandle(g_hook_thread);
         g_hook_thread = NULL;
     }
-    InterlockedExchange(&g_hk_held, 0);
+    InterlockedExchange(&g_n_ll_hks, 0);
+    InterlockedExchange(&g_ll_held_vk, 0);
     InterlockedExchange(&g_solo_win_vk, 0);
     InterlockedExchange(&g_solo_win_dirty, 0);
 }
 
-bool hotkey_install(HWND hwnd, uint32_t mods, uint32_t vk) {
+bool hotkey_install(HWND hwnd, const OpenHotkey *hks, size_t n) {
     hotkey_uninstall(hwnd);
-    if ((mods & HK_MOD_WIN) == 0) {
-        return RegisterHotKey(hwnd, 1, mods | MOD_NOREPEAT, vk) != 0;
+    if (!hks || n == 0) return false;
+    if (n > MAX_HOTKEYS) n = MAX_HOTKEYS;
+
+    OpenHotkey ll_list[MAX_HOTKEYS];
+    size_t n_ll = 0;
+    bool all_ok = true;
+    for (size_t i = 0; i < n; i++) {
+        if ((hks[i].mods & HK_MOD_WIN) == 0) {
+            if (!RegisterHotKey(hwnd, (int)(i + 1), hks[i].mods | MOD_NOREPEAT, hks[i].vk)) {
+                all_ok = false;
+            }
+        } else {
+            ll_list[n_ll++] = hks[i];
+        }
     }
+    if (n_ll == 0) return all_ok;
+
     g_hk_target = (LONG_PTR)hwnd;
-    InterlockedExchange(&g_hk_mods, (LONG)mods);
-    InterlockedExchange(&g_hk_vk, (LONG)vk);
+    memcpy(g_ll_hks, ll_list, n_ll * sizeof(OpenHotkey));
+    InterlockedExchange(&g_n_ll_hks, (LONG)n_ll);
 
     HookInit init = { CreateEventW(NULL, TRUE, FALSE, NULL), false };
     if (!init.ready_evt) return false;
     HANDLE th = CreateThread(NULL, 256 * 1024, hk_thread_proc, &init, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    bool ok = false;
+    bool hook_ok = false;
     if (th) {
         WaitForSingleObject(init.ready_evt, INFINITE);
-        ok = init.ok;
-        if (ok) g_hook_thread = th;
+        hook_ok = init.ok;
+        if (hook_ok) g_hook_thread = th;
         else CloseHandle(th);
     }
     CloseHandle(init.ready_evt);
-    return ok;
+    return all_ok && hook_ok;
 }
 
 static int helper_apps(int argc, wchar_t **argv) {
@@ -298,6 +327,7 @@ static int helper_uninstall(void) {
 
     ui_signal_running(WM_APP_QUIT);
     for (int i = 0; i < 50 && FindWindowW(LYARIS_CLASS, NULL); i++) Sleep(50);
+    apply_user_search_policy(false);
 
     const wchar_t *qargs[] = { L"/Query", L"/TN", L"Lyaris" };
     const wchar_t *dargs[] = { L"/Delete", L"/F", L"/TN", L"Lyaris" };
@@ -415,15 +445,17 @@ void WINAPI LyarisEntry(void) {
             rc = helper_startup(sub_argc, sub_argv);
         } else if (_wcsicmp(sub_argv[0], L"--quit") == 0) {
             ui_signal_running(WM_APP_QUIT);
+        } else if (_wcsicmp(sub_argv[0], L"--settings") == 0) {
+            if (!ui_signal_running(WM_APP_SETTINGS)) ui_run(2);
         } else if (_wcsicmp(sub_argv[0], L"--uninstall") == 0) {
             rc = helper_uninstall();
         } else if (_wcsicmp(sub_argv[0], L"--background") == 0) {
-            ui_run(false);
+            ui_run(0);
         } else {
-            ui_run(true);
+            ui_run(1);
         }
     } else {
-        ui_run(true);
+        ui_run(1);
     }
 
     free_argv_w(argv, argc);

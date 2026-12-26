@@ -23,6 +23,7 @@
 #define WM_APP_TRIM       (WM_APP + 5)
 #define WM_APP_PICK_DONE  (WM_APP + 6)
 #define WM_APP_SYNC_TASK  (WM_APP + 7)
+#define WM_APP_SETTINGS   (WM_APP + 8)
 
 #define LYARIS_CLASS L"LyarisSpotlight"
 
@@ -136,13 +137,28 @@ bool run_capture_stdout(const wchar_t *prog, const wchar_t *const *args, size_t 
 typedef enum { THEME_AUTO = 0, THEME_DARK = 1, THEME_LIGHT = 2 } ThemeMode;
 typedef enum { BACKDROP_GLASS = 0, BACKDROP_ACRYLIC = 1, BACKDROP_MICA = 2, BACKDROP_SOLID = 3 } BackdropMode;
 
+#define MAX_HOTKEYS 4
+
+typedef struct {
+    uint32_t mods;
+    uint32_t vk;
+} OpenHotkey;
+
 typedef struct {
     uint8_t mods;
     uint16_t vk;
 } Keybind;
 
-static inline bool keybind_matches(Keybind kb, uint8_t mods, uint16_t vk) {
-    return kb.vk != 0 && kb.vk == vk && kb.mods == mods;
+typedef struct {
+    Keybind items[MAX_HOTKEYS];
+    uint8_t count;
+} KeybindList;
+
+static inline bool keybind_matches(KeybindList kl, uint8_t mods, uint16_t vk) {
+    for (uint8_t i = 0; i < kl.count; i++) {
+        if (kl.items[i].vk != 0 && kl.items[i].vk == vk && kl.items[i].mods == mods) return true;
+    }
+    return false;
 }
 
 typedef struct {
@@ -159,30 +175,31 @@ typedef struct {
 
 typedef struct {
     char *hotkey_raw;
-    uint32_t hotkey_mods;
-    uint32_t hotkey_vk;
+    OpenHotkey open_hks[MAX_HOTKEYS];
+    uint8_t n_open_hks;
     char *hotkey_label;
 
     char *hk_favorite_raw;
-    Keybind hk_favorite;
+    KeybindList hk_favorite;
     char *hk_hide_raw;
-    Keybind hk_hide;
+    KeybindList hk_hide;
     char *hk_explorer_raw;
-    Keybind hk_explorer;
+    KeybindList hk_explorer;
     char *hk_web_search_raw;
-    Keybind hk_web_search;
+    KeybindList hk_web_search;
     char *hk_admin_raw;
-    Keybind hk_admin;
+    KeybindList hk_admin;
     char *hk_quick_raw;
-    uint8_t hk_quick_mods;
+    uint8_t hk_quick_mods[MAX_HOTKEYS];
+    uint8_t n_quick_mods;
     char *hk_new_raw;
-    Keybind hk_new;
+    KeybindList hk_new;
     char *hk_delete_raw;
-    Keybind hk_delete;
+    KeybindList hk_delete;
     char *hk_back_raw;
-    Keybind hk_back;
+    KeybindList hk_back;
     char *hk_default_raw;
-    Keybind hk_default;
+    KeybindList hk_default;
 
     bool start_at_login;
     bool disable_windows_start;
@@ -227,8 +244,15 @@ bool config_is_hidden_str(const Config *c, const char *target);
 bool config_is_hidden_w(const Config *c, const uint16_t *target, size_t len);
 bool config_add_hidden(Config *c, const uint16_t *title, size_t tlen, const uint16_t *target, size_t tgtlen);
 bool config_set_hotkey(Config *c, const char *raw);
-bool config_set_keybind(char **raw_slot, Keybind *kb_slot, const char *raw);
+bool config_add_hotkey(Config *c, const char *single_raw);
+bool config_pop_hotkey(Config *c);
+bool config_set_keybind(char **raw_slot, KeybindList *kl_slot, const char *raw);
+bool config_add_keybind(char **raw_slot, KeybindList *kl_slot, const char *single_raw);
+bool config_pop_keybind(char **raw_slot, KeybindList *kl_slot);
 bool config_set_quick_mods(Config *c, const char *raw);
+bool config_add_quick_mods(Config *c, const char *single_raw);
+bool config_pop_quick_mods(Config *c);
+bool quick_mods_matches(const Config *c, uint8_t mods);
 void config_set_str(char **slot, const char *val);
 bool config_add_command_line(Config *c, const char *line);
 bool config_update_command_line(Config *c, size_t idx, const char *line);
@@ -245,8 +269,11 @@ bool config_remove_extra_root(Config *c, size_t idx);
 void config_clear_extra_roots(Config *c);
 
 bool parse_hotkey(const char *s, uint32_t *mods, uint32_t *vk, char *label_buf, size_t label_cap);
+bool parse_hotkey_list(const char *s, OpenHotkey *out, uint8_t *n_out, char *label_buf, size_t label_cap);
 bool parse_mods(const char *s, uint8_t *mods);
+bool parse_mods_list(const char *s, uint8_t *out, uint8_t *n_out);
 bool parse_keybind(const char *s, Keybind *kb);
+bool parse_keybind_list(const char *s, KeybindList *kl);
 bool format_keybind_raw(uint8_t mods, uint16_t vk, char *buf, size_t cap);
 bool format_hotkey_raw(uint32_t mods, uint32_t vk, char *buf, size_t cap);
 void format_mods_raw(uint8_t mods, char *buf, size_t cap);
@@ -254,6 +281,7 @@ void format_hk_display(const char *raw, char *buf, size_t cap);
 
 void sync_startup_task(bool enabled, const wchar_t *exe, HWND notify_hwnd);
 int helper_startup(int argc, wchar_t **argv);
+void apply_user_search_policy(bool disable);
 bool shell_policy_matches(bool disable);
 bool shell_policy_any_set(void);
 int helper_shell_policy(int argc, wchar_t **argv);
@@ -454,10 +482,10 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
 
 void hotkey_tap_noop(void);
 void hotkey_uninstall(HWND hwnd);
-bool hotkey_install(HWND hwnd, uint32_t mods, uint32_t vk);
+bool hotkey_install(HWND hwnd, const OpenHotkey *hks, size_t n);
 
 bool ui_signal_running(UINT msg);
-void ui_run(bool show_now);
+void ui_run(int start_mode);
 
 int32_t sh_build_apps_cache(const uint16_t *out_path, int32_t icon_px, const uint16_t *exts);
 int32_t sh_open(const uint16_t *target, const uint16_t *verb);

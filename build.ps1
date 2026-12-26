@@ -136,7 +136,7 @@ $exeOut = Join-Path $build 'lyaris.exe'
     -e LyarisEntry `
     $coreObj @coldObjs $crtObj $resObj `
     -o $exeOut `
-    '-Wl,--gc-sections,--nxcompat,--dynamicbase,--high-entropy-va,--stack,262144' `
+    '-Wl,--gc-sections,--nxcompat,--dynamicbase,--high-entropy-va' `
     -lgdi32 -luser32 -ldwmapi -ladvapi32 -lkernel32
 if ($LASTEXITCODE -ne 0) { throw "lyaris.exe link failed" }
 

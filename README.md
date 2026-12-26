@@ -6,13 +6,13 @@ A minimal native application and file launcher for Windows 11 written in pure CR
 
 <img src="assets/preview.png" width="820" alt="Lyaris">
 
-Single `~141 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependencies
+Single `~146 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependencies
 
 </div>
 
 ## Size & RAM
 
-- **Binary:** `140.5 KB` single portable executable (5 core Win32 DLLs, zero CRT)
+- **Binary:** `146.0 KB` single portable executable (5 core Win32 DLLs, zero CRT)
 - **Config:** `%LOCALAPPDATA%\Lyaris\config.ini` (editable in-app via **Configure**)
 
 | Setup | Idle RAM | Background Processes |
@@ -22,10 +22,11 @@ Single `~141 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependen
 
 ## Usage
 
-- Run `lyaris.exe` and press `Alt+Space` (default) to toggle the launcher.
+- Run `lyaris.exe` and press `Alt+Space` to toggle the launcher.
 - Type to search installed apps, indexed files/folders, and built-in commands.
 - Prefix with `>` to run a shell command (e.g. `> whoami`), or type a URL/path (`github.com`, `localhost:3000`, `C:\Windows`, `%appdata%`).
 - Type `Configure` to edit settings, hotkeys, extra folders, custom commands, and hidden items in-app.
+- Press `Ctrl+N` on any hotkey in Settings to add another binding, `Ctrl+X` to remove the last one, or `Ctrl+D` to reset.
 - Run `lyaris.exe --quit` to exit, or `lyaris.exe --uninstall` to uninstall.
 
 ## Configure
@@ -70,7 +71,7 @@ Open **Configure** directly inside Lyaris.
 | `Custom Commands` | `40` | `Name \| aliases = command` (`@` hides console) |
 | `Hidden Items` | `0` | File picker list |
 
-> **`Disable Windows Start`:** Requires admin (UAC prompt). Disables `WSearch`, sets registry policies to prevent `StartMenuExperienceHost.exe` and `SearchHost.exe` from launching, and injects `lyaris_tb.dll` into `explorer.exe` to hide the Start button.
+> **`Disable Windows Start`:** Disables `WSearch`, sets registry policies to prevent `StartMenuExperienceHost.exe` and `SearchHost.exe` from launching, and injects `lyaris_tb.dll` into `explorer.exe` to hide the Start button.
 
 > **`Start at Login`:** Runs at highest privileges via Task Scheduler so Windows UIPI doesn't block the hotkey over elevated windows.
 

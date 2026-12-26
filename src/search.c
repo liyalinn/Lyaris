@@ -212,10 +212,20 @@ bool detect_url(const char *raw, ByteBuf *out) {
 
     static const char kFileExts[] =
         "|txt|ini|log|exe|dll|bat|cmd|ps1|py|js|ts|rs|"
-        "cpp|cs|json|xml|yaml|yml|toml|png|jpg|jpeg|gif|"
-        "webp|svg|ico|mp3|mp4|mkv|wav|zip|rar|pdf|doc|"
-        "docx|xls|xlsx|ppt|pptx|lnk|cfg|bin|tmp|bak|dat|"
-        "db|sql|md|css|html|htm|msc|cpl|msi|iso|";
+        "cpp|cc|cxx|hh|hpp|hxx|cs|go|sh|zsh|bash|fish|"
+        "scss|sass|less|jsx|tsx|vue|svelte|lock|env|"
+        "java|kt|kts|rb|php|lua|zig|nim|swift|dart|ex|"
+        "exs|hs|ml|clj|jl|pl|pm|cmake|gradle|sln|"
+        "csproj|vcxproj|proto|graphql|wasm|obj|lib|so|"
+        "dylib|pdb|map|json|xml|yaml|yml|toml|png|jpg|"
+        "jpeg|gif|webp|svg|ico|bmp|tif|tiff|avif|heic|"
+        "mp3|mp4|mkv|wav|flac|ogg|opus|aac|m4a|mov|avi|"
+        "webm|wmv|zip|rar|tar|gz|tgz|bz2|xz|7z|zst|whl|"
+        "deb|rpm|dmg|pkg|apk|pdf|doc|docx|xls|xlsx|ppt|"
+        "pptx|lnk|cfg|bin|tmp|bak|dat|db|sql|sqlite|csv|"
+        "tsv|md|css|html|htm|rtf|odt|ods|odp|epub|tex|"
+        "rst|patch|diff|pem|crt|key|pub|sig|sha256|ttf|"
+        "otf|woff|woff2|hlsl|glsl|wgsl|asm|msc|cpl|msi|iso|";
     if (!has_path && !port_ok && tld_len <= 12) {
         char probe[16];
         probe[0] = '|';
@@ -300,6 +310,12 @@ typedef struct {
 } FileHit;
 
 typedef struct {
+    uint8_t name[64];
+    uint16_t len;
+    uint32_t mask;
+} RootMeta;
+
+typedef struct {
     const FileIndex *fi;
     const History *history;
     uint64_t now;
@@ -308,21 +324,80 @@ typedef struct {
     uint32_t qmask;
     int32_t min_score;
     uint16_t today;
+    bool multi;
+    const RootMeta *rmeta;
+    size_t n_rmeta;
     size_t start;
     size_t end;
     FileHit top[TOP_K + 1];
     size_t n_top;
 } ScanTask;
 
+static size_t append_seg(uint8_t *dst, size_t pos, size_t cap, const uint8_t *src, size_t slen) {
+    if (slen == 0 || pos >= cap) return pos;
+    if (pos > 0 && pos < cap) dst[pos++] = ' ';
+    size_t avail = cap - pos;
+    if (slen > avail) slen = avail;
+    memcpy(dst + pos, src, slen);
+    return pos + slen;
+}
+
 static void scan_range(ScanTask *t) {
     const FileIndex *fi = t->fi;
     int32_t floor_s = t->min_score;
     size_t nt = 0;
+    bool multi = t->multi;
     for (size_t i = t->start; i < t->end; i++) {
-        if ((fi->entries[i].mask & t->qmask) != t->qmask) continue;
+        uint32_t emask = fi->entries[i].mask;
+        bool base_mask_ok = (emask & t->qmask) == t->qmask;
+        uint32_t p1 = fi->entries[i].parent;
+        uint32_t p2 = 0x80000000u;
+        if (!base_mask_ok) {
+            if (!multi) continue;
+            uint32_t cm = emask;
+            if ((p1 & 0x80000000u) == 0) {
+                cm |= fi->entries[p1].mask;
+                p2 = fi->entries[p1].parent;
+                if ((p2 & 0x80000000u) == 0) {
+                    cm |= fi->entries[p2].mask;
+                } else {
+                    size_t r = (size_t)(p2 & ~0x80000000u);
+                    if (r < t->n_rmeta) cm |= t->rmeta[r].mask;
+                }
+            } else {
+                size_t r = (size_t)(p1 & ~0x80000000u);
+                if (r < t->n_rmeta) cm |= t->rmeta[r].mask;
+            }
+            if ((cm & t->qmask) != t->qmask) continue;
+        }
         uint16_t nl = 0;
         const uint8_t *nm = fi_name(fi, i, &nl);
-        int32_t s = fz_score_query(t->q8, (int32_t)t->qlen, nm, (int32_t)nl, 0);
+        int32_t s = base_mask_ok ? fz_score_query(t->q8, (int32_t)t->qlen, nm, (int32_t)nl, 0) : 0;
+        int32_t path_pen = 0;
+        if (s < floor_s && multi) {
+            uint8_t comb[255];
+            size_t cl = 0;
+            if ((p1 & 0x80000000u) == 0) {
+                uint32_t pp = fi->entries[p1].parent;
+                if ((pp & 0x80000000u) == 0) {
+                    uint16_t l2 = 0;
+                    const uint8_t *n2 = fi_name(fi, pp, &l2);
+                    cl = append_seg(comb, cl, sizeof(comb), n2, l2);
+                } else {
+                    size_t r = (size_t)(pp & ~0x80000000u);
+                    if (r < t->n_rmeta) cl = append_seg(comb, cl, sizeof(comb), t->rmeta[r].name, t->rmeta[r].len);
+                }
+                uint16_t l1 = 0;
+                const uint8_t *n1 = fi_name(fi, p1, &l1);
+                cl = append_seg(comb, cl, sizeof(comb), n1, l1);
+            } else {
+                size_t r = (size_t)(p1 & ~0x80000000u);
+                if (r < t->n_rmeta) cl = append_seg(comb, cl, sizeof(comb), t->rmeta[r].name, t->rmeta[r].len);
+            }
+            cl = append_seg(comb, cl, sizeof(comb), nm, nl);
+            int32_t ps = fz_score_query(t->q8, (int32_t)t->qlen, comb, (int32_t)cl, 0);
+            if (ps > s) { s = ps; path_pen = 150; }
+        }
         if (s < floor_s) continue;
         uint16_t days = fi->entries[i].meta & ~DIR_BIT;
         uint16_t age = t->today > days ? (uint16_t)(t->today - days) : 0;
@@ -336,7 +411,7 @@ static void scan_range(ScanTask *t) {
             hist = history_boost(t->history, fp.data, fp.len, t->now);
             wb_free(&fp);
         }
-        s = s + rec - (int32_t)deep_d * 60 + hist;
+        s = s - path_pen + rec - (int32_t)deep_d * 60 + hist;
 
         size_t lo = 0, hi = nt;
         while (lo < hi) {
@@ -363,8 +438,9 @@ static DWORD WINAPI scan_worker(LPVOID p) {
 }
 
 static int cmp_file_hit_desc(const void *a, const void *b) {
-    int32_t sa = ((const FileHit *)a)->score, sb = ((const FileHit *)b)->score;
-    return sa < sb ? 1 : (sa > sb ? -1 : 0);
+    const FileHit *fa = (const FileHit *)a, *fb = (const FileHit *)b;
+    if (fa->score != fb->score) return fa->score < fb->score ? 1 : -1;
+    return fa->idx < fb->idx ? -1 : (fa->idx > fb->idx ? 1 : 0);
 }
 
 static size_t scan_files(const FileIndex *fi, const History *history, uint64_t now,
@@ -372,6 +448,26 @@ static size_t scan_files(const FileIndex *fi, const History *history, uint64_t n
                          uint32_t qmask, int32_t min_s, uint16_t today, FileHit *out_hits) {
     size_t n = fi->n_entries;
     if (n == 0) return 0;
+    bool multi = memchr(q8, ' ', qlen) != NULL;
+    RootMeta rmeta[64];
+    size_t n_rmeta = 0;
+    if (multi && fi->n_roots > 0) {
+        n_rmeta = fi->n_roots < 64 ? fi->n_roots : 64;
+        for (size_t r = 0; r < n_rmeta; r++) {
+            const wchar_t *rp = fi->roots[r];
+            size_t rl = fi->root_lens[r];
+            while (rl > 0 && rp[rl - 1] == L'\\') rl--;
+            size_t st = rl;
+            while (st > 0 && rp[st - 1] != L'\\') st--;
+            ByteBuf rb = {0};
+            if (rl > st) wtf8_push(&rb, (const uint16_t *)(rp + st), rl - st);
+            size_t cl = rb.len < sizeof(rmeta[r].name) ? rb.len : sizeof(rmeta[r].name);
+            if (cl > 0) memcpy(rmeta[r].name, rb.data, cl);
+            rmeta[r].len = (uint16_t)cl;
+            rmeta[r].mask = cl > 0 ? fi_char_mask(rmeta[r].name, cl) : 0u;
+            bb_free(&rb);
+        }
+    }
     size_t n_threads = 1;
     if (n >= 40000) {
         SYSTEM_INFO si;
@@ -384,7 +480,9 @@ static size_t scan_files(const FileIndex *fi, const History *history, uint64_t n
         ScanTask task;
         task.fi = fi; task.history = history; task.now = now;
         task.q8 = q8; task.qlen = qlen; task.qmask = qmask;
-        task.min_score = min_s; task.today = today; task.start = 0; task.end = n; task.n_top = 0;
+        task.min_score = min_s; task.today = today;
+        task.multi = multi; task.rmeta = rmeta; task.n_rmeta = n_rmeta;
+        task.start = 0; task.end = n; task.n_top = 0;
         scan_range(&task);
         memcpy(out_hits, task.top, task.n_top * sizeof(FileHit));
         return task.n_top;
@@ -397,7 +495,7 @@ static size_t scan_files(const FileIndex *fi, const History *history, uint64_t n
         size_t st = i * chunk;
         size_t en = st + chunk;
         if (en > n) en = n;
-        tasks[i] = (ScanTask){ fi, history, now, q8, qlen, qmask, min_s, today, st, en, {{0}}, 0 };
+        tasks[i] = (ScanTask){ fi, history, now, q8, qlen, qmask, min_s, today, multi, rmeta, n_rmeta, st, en, {{0}}, 0 };
         threads[i] = (i > 0) ? CreateThread(NULL, 256 * 1024, scan_worker, &tasks[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL) : NULL;
     }
 
@@ -436,8 +534,11 @@ static void set_file_icon(const AppsCache *ac, bool dir, const uint8_t *ext, siz
 }
 
 static int cmp_item_score_desc(const void *a, const void *b) {
-    int32_t sa = ((const ResultItem *)a)->score, sb = ((const ResultItem *)b)->score;
-    return sa < sb ? 1 : (sa > sb ? -1 : 0);
+    const ResultItem *ra = (const ResultItem *)a, *rb = (const ResultItem *)b;
+    if (ra->score != rb->score) return ra->score < rb->score ? 1 : -1;
+    int tc = _wcsicmp((const wchar_t *)ra->title, (const wchar_t *)rb->title);
+    if (tc != 0) return tc;
+    return _wcsicmp((const wchar_t *)ra->target, (const wchar_t *)rb->target);
 }
 
 static int cmp_item_fav_rank(const void *a, const void *b) {
@@ -713,6 +814,7 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
             wb_free(&title);
             wb_free(&target);
         }
+        if (files.len > 1) qsort(files.items, files.len, sizeof(ResultItem), cmp_item_score_desc);
     }
 
     if (has_run && !config_is_hidden_str(cx->cfg, (const char *)det_run.data)) {

@@ -140,9 +140,9 @@ static void test_config_parse_and_hidden(void) {
     CHECK(c.start_at_login == true);
     CHECK(c.disable_windows_start == true);
     CHECK(c.trim_memory == false);
-    CHECK(c.hotkey_mods == HK_MOD_ALT && c.hotkey_vk == VK_SPACE);
-    CHECK(c.hk_favorite.mods == MOD_BIT_CTRL && c.hk_favorite.vk == 'D');
-    CHECK(c.hk_hide.vk == 0);
+    CHECK(c.n_open_hks == 1 && c.open_hks[0].mods == HK_MOD_ALT && c.open_hks[0].vk == VK_SPACE);
+    CHECK(c.hk_favorite.count == 1 && c.hk_favorite.items[0].mods == MOD_BIT_CTRL && c.hk_favorite.items[0].vk == 'D');
+    CHECK(c.hk_hide.count == 0);
     CHECK(c.show_taskbar == false);
     CHECK(c.theme == THEME_LIGHT);
     CHECK(c.backdrop == BACKDROP_ACRYLIC);
@@ -179,7 +179,15 @@ static void test_detect_url_and_run_and_encode(void) {
     b.len = 0;
     CHECK(!detect_url("config.ini", &b));
     CHECK(!detect_url("notes.txt", &b));
+    CHECK(!detect_url("main.go", &b));
+    CHECK(!detect_url("deploy.sh", &b));
+    CHECK(!detect_url("style.scss", &b));
+    CHECK(!detect_url("Cargo.lock", &b));
+    CHECK(!detect_url("App.tsx", &b));
     CHECK(!detect_url("hello world", &b));
+    b.len = 0;
+    CHECK(detect_url("foo.sh/install", &b));
+    CHECK(strcmp((const char *)b.data, "https://foo.sh/install") == 0);
 
     b.len = 0;
     CHECK(detect_run("> whoami", &b));
@@ -263,29 +271,55 @@ static void test_in_ui_config_mutations_and_hotkeys(void) {
     Config c;
     config_init_default(&c);
 
-    CHECK(c.hk_new.mods == MOD_BIT_CTRL && c.hk_new.vk == 'N');
-    CHECK(c.hk_delete.mods == MOD_BIT_CTRL && c.hk_delete.vk == 'X');
-    CHECK(c.hk_back.mods == MOD_BIT_CTRL && c.hk_back.vk == 'B');
-    CHECK(c.hk_default.mods == MOD_BIT_CTRL && c.hk_default.vk == 'D');
+    CHECK(c.hk_new.count == 1 && c.hk_new.items[0].mods == MOD_BIT_CTRL && c.hk_new.items[0].vk == 'N');
+    CHECK(c.hk_delete.count == 1 && c.hk_delete.items[0].mods == MOD_BIT_CTRL && c.hk_delete.items[0].vk == 'X');
+    CHECK(c.hk_back.count == 1 && c.hk_back.items[0].mods == MOD_BIT_CTRL && c.hk_back.items[0].vk == 'B');
+    CHECK(c.hk_default.count == 1 && c.hk_default.items[0].mods == MOD_BIT_CTRL && c.hk_default.items[0].vk == 'D');
 
-    char raw[64], disp[64];
+    char raw[64], disp[128];
     CHECK(format_keybind_raw(MOD_BIT_CTRL | MOD_BIT_SHIFT, VK_RETURN, raw, sizeof(raw)));
     CHECK(strcmp(raw, "ctrl+shift+enter") == 0);
     format_hk_display(raw, disp, sizeof(disp));
     CHECK(strcmp(disp, "Ctrl+Shift+Enter") == 0);
+    format_hk_display("lwin, rwin", disp, sizeof(disp));
+    CHECK(strcmp(disp, "LWin, RWin") == 0);
     CHECK(config_set_keybind(&c.hk_back_raw, &c.hk_back, "alt+left"));
-    CHECK(c.hk_back.mods == MOD_BIT_ALT && c.hk_back.vk == VK_LEFT);
+    CHECK(c.hk_back.count == 1 && c.hk_back.items[0].mods == MOD_BIT_ALT && c.hk_back.items[0].vk == VK_LEFT);
+    CHECK(config_add_keybind(&c.hk_back_raw, &c.hk_back, "ctrl+b"));
+    CHECK(c.hk_back.count == 2);
+    CHECK(keybind_matches(c.hk_back, MOD_BIT_ALT, VK_LEFT));
+    CHECK(keybind_matches(c.hk_back, MOD_BIT_CTRL, 'B'));
+    CHECK(config_add_keybind(&c.hk_back_raw, &c.hk_back, "ctrl+b") && c.hk_back.count == 2);
+    CHECK(config_pop_keybind(&c.hk_back_raw, &c.hk_back));
+    CHECK(c.hk_back.count == 1 && keybind_matches(c.hk_back, MOD_BIT_ALT, VK_LEFT));
+    CHECK(config_pop_keybind(&c.hk_back_raw, &c.hk_back));
+    CHECK(c.hk_back.count == 0 && strcmp(c.hk_back_raw, "none") == 0);
     CHECK(config_set_keybind(&c.hk_default_raw, &c.hk_default, "ctrl+r"));
-    CHECK(c.hk_default.mods == MOD_BIT_CTRL && c.hk_default.vk == 'R');
+    CHECK(c.hk_default.count == 1 && c.hk_default.items[0].mods == MOD_BIT_CTRL && c.hk_default.items[0].vk == 'R');
 
     CHECK(format_hotkey_raw(HK_MOD_WIN, 0, raw, sizeof(raw)) && strcmp(raw, "win") == 0);
     CHECK(format_hotkey_raw(HK_MOD_ALT, VK_SPACE, raw, sizeof(raw)) && strcmp(raw, "alt+space") == 0);
+    CHECK(config_set_hotkey(&c, "lwin"));
+    CHECK(c.n_open_hks == 1 && c.open_hks[0].mods == HK_MOD_WIN && c.open_hks[0].vk == VK_LWIN);
+    CHECK(config_add_hotkey(&c, "rwin"));
+    CHECK(c.n_open_hks == 2 && c.open_hks[1].vk == VK_RWIN);
+    CHECK(strcmp(c.hotkey_label, "LWin, RWin") == 0);
+    CHECK(config_add_hotkey(&c, "rwin") && c.n_open_hks == 2);
+    CHECK(config_add_hotkey(&c, "alt+space"));
+    CHECK(config_add_hotkey(&c, "ctrl+shift+k"));
+    CHECK(c.n_open_hks == MAX_HOTKEYS);
+    CHECK(!config_add_hotkey(&c, "ctrl+f1"));
+    CHECK(config_pop_hotkey(&c));
+    CHECK(c.n_open_hks == 3);
     CHECK(config_set_hotkey(&c, "ctrl+shift+k"));
-    CHECK(c.hotkey_mods == (HK_MOD_CTRL | HK_MOD_SHIFT) && c.hotkey_vk == 'K');
+    CHECK(c.n_open_hks == 1 && c.open_hks[0].mods == (HK_MOD_CTRL | HK_MOD_SHIFT) && c.open_hks[0].vk == 'K');
 
     format_mods_raw(MOD_BIT_CTRL | MOD_BIT_ALT, raw, sizeof(raw));
     CHECK(strcmp(raw, "ctrl+alt") == 0);
-    CHECK(config_set_quick_mods(&c, raw) && c.hk_quick_mods == (MOD_BIT_CTRL | MOD_BIT_ALT));
+    CHECK(config_set_quick_mods(&c, raw) && c.n_quick_mods == 1 && c.hk_quick_mods[0] == (MOD_BIT_CTRL | MOD_BIT_ALT));
+    CHECK(config_add_quick_mods(&c, "shift"));
+    CHECK(c.n_quick_mods == 2 && quick_mods_matches(&c, MOD_BIT_CTRL | MOD_BIT_ALT) && quick_mods_matches(&c, MOD_BIT_SHIFT));
+    CHECK(config_pop_quick_mods(&c) && c.n_quick_mods == 1 && !quick_mods_matches(&c, MOD_BIT_SHIFT));
 
     size_t n0 = c.n_commands;
     CHECK(config_add_command_line(&c, "Build App | ba = @cmd.exe /c echo ok"));
@@ -513,6 +547,68 @@ static void test_command_history_and_drive_root_path(void) {
     config_free(&cfg);
 }
 
+static void test_multi_hotkey_ini_and_parent_path_search(void) {
+    const char *ini =
+        "[hotkeys]\n"
+        "open = lwin, rwin, alt+space\n"
+        "back = ctrl+b, alt+left\n"
+        "quick_launch = alt, ctrl\n";
+    Config cfg = {0};
+    config_parse(&cfg, ini, strlen(ini));
+    CHECK(cfg.n_open_hks == 3);
+    CHECK(cfg.open_hks[0].vk == VK_LWIN && cfg.open_hks[1].vk == VK_RWIN && cfg.open_hks[2].vk == VK_SPACE);
+    CHECK(strcmp(cfg.hotkey_label, "LWin, RWin, Alt+Space") == 0);
+    CHECK(cfg.hk_back.count == 2 && keybind_matches(cfg.hk_back, MOD_BIT_CTRL, 'B') && keybind_matches(cfg.hk_back, MOD_BIT_ALT, VK_LEFT));
+    CHECK(cfg.n_quick_mods == 2 && quick_mods_matches(&cfg, MOD_BIT_ALT) && quick_mods_matches(&cfg, MOD_BIT_CTRL));
+
+    History hist = {0};
+    Favorites favs = {0};
+    FileIndex fi = {0};
+    wchar_t *roots[2] = { (wchar_t *)L"C:\\Users\\me\\Desktop", (wchar_t *)L"C:\\Games" };
+    size_t rlens[2] = { wcslen(roots[0]), wcslen(roots[1]) };
+    fi.roots = roots;
+    fi.root_lens = rlens;
+    fi.n_roots = 2;
+
+    FileEntry ents[5];
+    uint32_t o0 = (uint32_t)fi.names.len; bb_push_str(&fi.names, "Terraria");
+    ents[0] = (FileEntry){ o0, 0x80000001u, 8, 1, fi_char_mask((const uint8_t *)"Terraria", 8) };
+    uint32_t o1 = (uint32_t)fi.names.len; bb_push_str(&fi.names, "ResourcePacks");
+    ents[1] = (FileEntry){ o1, 0, 13, 1, fi_char_mask((const uint8_t *)"ResourcePacks", 13) };
+    uint32_t o2 = (uint32_t)fi.names.len; bb_push_str(&fi.names, "Minecraft");
+    ents[2] = (FileEntry){ o2, 0x80000001u, 9, 1, fi_char_mask((const uint8_t *)"Minecraft", 9) };
+    uint32_t o3 = (uint32_t)fi.names.len; bb_push_str(&fi.names, "ResourcePacks");
+    ents[3] = (FileEntry){ o3, 2, 13, 1, fi_char_mask((const uint8_t *)"ResourcePacks", 13) };
+    uint32_t o4 = (uint32_t)fi.names.len; bb_push_str(&fi.names, "README.txt");
+    ents[4] = (FileEntry){ o4, 0x80000000u, 10, 0, fi_char_mask((const uint8_t *)"README.txt", 10) };
+    fi.entries = ents;
+    fi.n_entries = 5;
+
+    SearchCtx cx = { NULL, &fi, &hist, &favs, &cfg, 0 };
+    ResultList rl = {0};
+
+    search_run(L"terraria resource", 17, &cx, &rl);
+    CHECK(rl.len >= 1);
+    CHECK(wcscmp((const wchar_t *)rl.items[0].title, L"ResourcePacks") == 0);
+    CHECK(wcscmp((const wchar_t *)rl.items[0].target, L"C:\\Games\\Terraria\\ResourcePacks") == 0);
+
+    search_run(L"desktop readme", 14, &cx, &rl);
+    CHECK(rl.len >= 1);
+    CHECK(wcscmp((const wchar_t *)rl.items[0].title, L"README.txt") == 0);
+    CHECK(wcscmp((const wchar_t *)rl.items[0].target, L"C:\\Users\\me\\Desktop\\README.txt") == 0);
+
+    search_run(L"resourcepacks", 13, &cx, &rl);
+    CHECK(rl.len >= 2);
+    CHECK(wcscmp((const wchar_t *)rl.items[0].target, L"C:\\Games\\Minecraft\\ResourcePacks") == 0);
+    CHECK(wcscmp((const wchar_t *)rl.items[1].target, L"C:\\Games\\Terraria\\ResourcePacks") == 0);
+
+    result_list_free(&rl);
+    bb_free(&fi.names);
+    favorites_free(&favs);
+    history_free(&hist);
+    config_free(&cfg);
+}
+
 int main(void) {
     printf("Running Lyaris pure-C unit tests...\n");
     RUN(test_match_tiers_ordered);
@@ -528,6 +624,7 @@ int main(void) {
     RUN(test_search_commands_and_favorites);
     RUN(test_search_dedup_apps_and_commands);
     RUN(test_command_history_and_drive_root_path);
+    RUN(test_multi_hotkey_ini_and_parent_path_search);
     RUN(test_fmt_and_parse_numbers);
     RUN(test_in_ui_config_mutations_and_hotkeys);
     RUN(test_config_atomic_ini_roundtrip);

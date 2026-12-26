@@ -460,6 +460,7 @@ typedef struct {
     int32_t editing_setting;
     int32_t edit_sub_idx;
     bool capturing_hk;
+    bool cap_append;
     bool applying_theme;
     bool picker_open;
     UiPage picker_page;
@@ -765,7 +766,7 @@ static HANDLE ui_spawn_helper(const Ui *u, const wchar_t *const *args, size_t na
 
 static void ui_spawn_open(const Ui *u, const uint16_t *target, size_t len, bool as_admin) {
     AllowSetForegroundWindow(ASFW_ANY);
-    const wchar_t *verb = (as_admin && !is_elevated()) ? L"runas" : L"";
+    const wchar_t *verb = as_admin ? L"runas" : L"";
     wchar_t *tw = xwcsdup_n(target, len);
     if (!tw) return;
     const wchar_t *args[3] = { L"--open", verb, tw };
@@ -776,7 +777,7 @@ static void ui_spawn_open(const Ui *u, const uint16_t *target, size_t len, bool 
 
 static void ui_spawn_run(const Ui *u, const uint16_t *cmdline, size_t len, bool as_admin) {
     AllowSetForegroundWindow(ASFW_ANY);
-    const wchar_t *verb = (as_admin && !is_elevated()) ? L"runas" : L"";
+    const wchar_t *verb = as_admin ? L"runas" : L"";
     wchar_t *cw = xwcsdup_n(cmdline, len);
     if (!cw) return;
     const wchar_t *args[3] = { L"--run", verb, cw };
@@ -833,6 +834,7 @@ static void ui_spawn_shell_policy(const Ui *u, bool disable) {
 }
 
 static void ui_apply_windows_start(const Ui *u, bool disable) {
+    apply_user_search_policy(disable);
     ui_spawn_taskbar(u, disable);
     ui_spawn_shell_policy(u, disable);
 }
@@ -897,7 +899,7 @@ static void ui_build_settings_rows(Ui *u) {
     const Config *c = &u->cfg;
 
     if (u->page == PAGE_SETTINGS) {
-        char val[64];
+        char val[128];
         for (int sid = 0; sid < SET_COUNT; sid++) {
             const char *lbl = "";
             const char *v = val;
@@ -1001,7 +1003,13 @@ static void ui_build_settings_rows(Ui *u) {
             }
 
             if (u->capturing_hk && u->cap_setting == (SettingId)sid) {
-                v = "";
+                if (u->cap_append && val[0] && !ascii_ieq(val, "none")) {
+                    size_t vl = strlen(val);
+                    if (vl + 5 < sizeof(val)) memcpy(val + vl, ", ...", 6);
+                    v = val;
+                } else {
+                    v = "";
+                }
             }
             if (filter_matches_u8(q8, qlen, lbl, v)) {
                 cfg_rows_push_u8(u, lbl, v, gl, sid, acc);
@@ -1709,10 +1717,11 @@ static void ui_cancel_capture(Ui *u) {
     if (!u->capturing_hk) return;
     SettingId was = u->cap_setting;
     u->capturing_hk = false;
+    u->cap_append = false;
     u->cap_win_vk = 0;
     u->cap_mods = 0;
     if (was == SET_HK_OPEN) {
-        hotkey_install(u->hwnd, u->cfg.hotkey_mods, u->cfg.hotkey_vk);
+        hotkey_install(u->hwnd, u->cfg.open_hks, u->cfg.n_open_hks);
     }
 }
 
@@ -1948,19 +1957,43 @@ static void ui_start_edit_subitem(Ui *u, size_t cfg_idx) {
 #define FX_POS     8u
 #define FX_INDEX   16u
 
-static bool ui_keybind_slot(Config *c, SettingId sid, char ***raw_out, Keybind **kb_out, const char **def_out) {
+static bool is_hotkey_setting(SettingId sid) {
+    return sid >= SET_HK_OPEN && sid <= SET_HK_DEFAULT;
+}
+
+static bool ui_keybind_slot(Config *c, SettingId sid, char ***raw_out, KeybindList **kl_out, const char **def_out) {
     switch (sid) {
-        case SET_HK_FAV:      *raw_out = &c->hk_favorite_raw;   *kb_out = &c->hk_favorite;   *def_out = "ctrl+f"; return true;
-        case SET_HK_HIDE:     *raw_out = &c->hk_hide_raw;       *kb_out = &c->hk_hide;       *def_out = "ctrl+h"; return true;
-        case SET_HK_EXPLORER: *raw_out = &c->hk_explorer_raw;   *kb_out = &c->hk_explorer;   *def_out = "ctrl+e"; return true;
-        case SET_HK_WEB:      *raw_out = &c->hk_web_search_raw; *kb_out = &c->hk_web_search; *def_out = "ctrl+s"; return true;
-        case SET_HK_ADMIN:    *raw_out = &c->hk_admin_raw;      *kb_out = &c->hk_admin;      *def_out = "ctrl+shift+enter"; return true;
-        case SET_HK_NEW:      *raw_out = &c->hk_new_raw;        *kb_out = &c->hk_new;        *def_out = "ctrl+n"; return true;
-        case SET_HK_DELETE:   *raw_out = &c->hk_delete_raw;     *kb_out = &c->hk_delete;     *def_out = "ctrl+x"; return true;
-        case SET_HK_BACK:     *raw_out = &c->hk_back_raw;       *kb_out = &c->hk_back;       *def_out = "ctrl+b"; return true;
-        case SET_HK_DEFAULT:  *raw_out = &c->hk_default_raw;    *kb_out = &c->hk_default;    *def_out = "ctrl+d"; return true;
+        case SET_HK_FAV:      *raw_out = &c->hk_favorite_raw;   *kl_out = &c->hk_favorite;   *def_out = "ctrl+f"; return true;
+        case SET_HK_HIDE:     *raw_out = &c->hk_hide_raw;       *kl_out = &c->hk_hide;       *def_out = "ctrl+h"; return true;
+        case SET_HK_EXPLORER: *raw_out = &c->hk_explorer_raw;   *kl_out = &c->hk_explorer;   *def_out = "ctrl+e"; return true;
+        case SET_HK_WEB:      *raw_out = &c->hk_web_search_raw; *kl_out = &c->hk_web_search; *def_out = "ctrl+s"; return true;
+        case SET_HK_ADMIN:    *raw_out = &c->hk_admin_raw;      *kl_out = &c->hk_admin;      *def_out = "ctrl+shift+enter"; return true;
+        case SET_HK_NEW:      *raw_out = &c->hk_new_raw;        *kl_out = &c->hk_new;        *def_out = "ctrl+n"; return true;
+        case SET_HK_DELETE:   *raw_out = &c->hk_delete_raw;     *kl_out = &c->hk_delete;     *def_out = "ctrl+x"; return true;
+        case SET_HK_BACK:     *raw_out = &c->hk_back_raw;       *kl_out = &c->hk_back;       *def_out = "ctrl+b"; return true;
+        case SET_HK_DEFAULT:  *raw_out = &c->hk_default_raw;    *kl_out = &c->hk_default;    *def_out = "ctrl+d"; return true;
         default: return false;
     }
+}
+
+static void ui_start_hk_capture(Ui *u, SettingId sid, bool append) {
+    if (!is_hotkey_setting(sid)) return;
+    if (append) {
+        char **rs = NULL;
+        KeybindList *kl = NULL;
+        const char *dv = NULL;
+        if (sid == SET_HK_OPEN && u->cfg.n_open_hks >= MAX_HOTKEYS) return;
+        if (sid == SET_HK_QUICK && u->cfg.n_quick_mods >= MAX_HOTKEYS) return;
+        if (ui_keybind_slot(&u->cfg, sid, &rs, &kl, &dv) && kl->count >= MAX_HOTKEYS) return;
+    }
+    u->capturing_hk = true;
+    u->cap_append = append;
+    u->cap_setting = sid;
+    u->cap_win_vk = 0;
+    u->cap_mods = 0;
+    if (sid == SET_HK_OPEN) hotkey_uninstall(u->hwnd);
+    ui_refresh(u, false);
+    ui_redraw(u);
 }
 
 static void ui_apply_setting_effects(Ui *u, uint32_t fx) {
@@ -1977,6 +2010,23 @@ static void ui_apply_setting_effects(Ui *u, uint32_t fx) {
     if (fx & (FX_METRICS | FX_POS)) ui_reposition(u);
     if (fx & FX_METRICS) ui_maybe_refresh_apps(u, false);
     ui_redraw(u);
+}
+
+static void ui_pop_selected_hotkey(Ui *u, SettingId sid) {
+    Config *c = &u->cfg;
+    bool ok = false;
+    char **raw_slot = NULL;
+    KeybindList *kl_slot = NULL;
+    const char *def_val = NULL;
+    if (sid == SET_HK_OPEN) {
+        ok = config_pop_hotkey(c);
+        if (ok) hotkey_install(u->hwnd, c->open_hks, c->n_open_hks);
+    } else if (sid == SET_HK_QUICK) {
+        ok = config_pop_quick_mods(c);
+    } else if (ui_keybind_slot(c, sid, &raw_slot, &kl_slot, &def_val)) {
+        ok = config_pop_keybind(raw_slot, kl_slot);
+    }
+    if (ok) ui_apply_setting_effects(u, 0);
 }
 
 static void ui_start_edit_setting(Ui *u, SettingId sid) {
@@ -2120,13 +2170,7 @@ static void ui_cycle_setting(Ui *u, SettingId sid, int dir) {
         case SET_HK_BACK:
         case SET_HK_DEFAULT:
             if (dir != 2) return;
-            u->capturing_hk = true;
-            u->cap_setting = sid;
-            u->cap_win_vk = 0;
-            u->cap_mods = 0;
-            if (sid == SET_HK_OPEN) hotkey_uninstall(u->hwnd);
-            ui_refresh(u, false);
-            ui_redraw(u);
+            ui_start_hk_capture(u, sid, false);
             return;
         case SET_SUB_ROOTS:
         case SET_SUB_COMMANDS:
@@ -2149,19 +2193,21 @@ static void ui_cycle_setting(Ui *u, SettingId sid, int dir) {
 static bool ui_commit_hotkey_capture(Ui *u, const char *raw) {
     Config *c = &u->cfg;
     bool ok = false;
+    bool app = u->cap_append;
     char **raw_slot = NULL;
-    Keybind *kb_slot = NULL;
+    KeybindList *kl_slot = NULL;
     const char *def_val = NULL;
     if (u->cap_setting == SET_HK_OPEN) {
-        ok = config_set_hotkey(c, raw);
-        if (ok) hotkey_install(u->hwnd, c->hotkey_mods, c->hotkey_vk);
+        ok = app ? config_add_hotkey(c, raw) : config_set_hotkey(c, raw);
+        if (ok) hotkey_install(u->hwnd, c->open_hks, c->n_open_hks);
     } else if (u->cap_setting == SET_HK_QUICK) {
-        ok = config_set_quick_mods(c, raw);
-    } else if (ui_keybind_slot(c, u->cap_setting, &raw_slot, &kb_slot, &def_val)) {
-        ok = config_set_keybind(raw_slot, kb_slot, raw);
+        ok = app ? config_add_quick_mods(c, raw) : config_set_quick_mods(c, raw);
+    } else if (ui_keybind_slot(c, u->cap_setting, &raw_slot, &kl_slot, &def_val)) {
+        ok = app ? config_add_keybind(raw_slot, kl_slot, raw) : config_set_keybind(raw_slot, kl_slot, raw);
     }
     if (ok) {
         u->capturing_hk = false;
+        u->cap_append = false;
         u->cap_win_vk = 0;
         u->cap_mods = 0;
         ui_save_config(u);
@@ -2246,11 +2292,11 @@ static void ui_reset_selected_default(Ui *u) {
     Config *c = &u->cfg;
     uint32_t fx = 0;
     char **raw_slot = NULL;
-    Keybind *kb_slot = NULL;
+    KeybindList *kl_slot = NULL;
     const char *def_val = NULL;
 
-    if (ui_keybind_slot(c, sid, &raw_slot, &kb_slot, &def_val)) {
-        config_set_keybind(raw_slot, kb_slot, def_val);
+    if (ui_keybind_slot(c, sid, &raw_slot, &kl_slot, &def_val)) {
+        config_set_keybind(raw_slot, kl_slot, def_val);
         ui_apply_setting_effects(u, 0);
         return;
     }
@@ -2281,7 +2327,7 @@ static void ui_reset_selected_default(Ui *u) {
         case SET_MAX_FILES:     c->max_files = 60000; fx |= FX_INDEX; break;
         case SET_HK_OPEN:
             config_set_hotkey(c, "alt+space");
-            hotkey_install(u->hwnd, c->hotkey_mods, c->hotkey_vk);
+            hotkey_install(u->hwnd, c->open_hks, c->n_open_hks);
             break;
         case SET_HK_QUICK:      config_set_quick_mods(c, "alt"); break;
         case SET_SUB_ROOTS:     config_clear_extra_roots(c); fx |= FX_INDEX; break;
@@ -2406,8 +2452,14 @@ static void ui_delete_selected_subitem(Ui *u) {
     if (!is_subpage(u->page) || u->sel >= u->n_cfg_rows) return;
     size_t cfg_idx = (size_t)u->cfg_rows[u->sel].tag;
     bool ok = false;
-    if (u->page == PAGE_COMMANDS) ok = config_remove_command(&u->cfg, cfg_idx);
-    else if (u->page == PAGE_HIDDEN) ok = config_remove_hidden(&u->cfg, cfg_idx);
+    if (u->page == PAGE_COMMANDS) {
+        if (cfg_idx < u->cfg.n_commands) {
+            const char *t = u->cfg.commands[cfg_idx].target;
+            if (ascii_ieq(t, "lyaris:settings") || ascii_ieq(t, "%APPDATA%\\Lyaris\\config.ini") ||
+                ascii_ieq(t, "%LOCALAPPDATA%\\Lyaris\\config.ini")) return;
+        }
+        ok = config_remove_command(&u->cfg, cfg_idx);
+    } else if (u->page == PAGE_HIDDEN) ok = config_remove_hidden(&u->cfg, cfg_idx);
     else if (u->page == PAGE_ROOTS) ok = config_remove_extra_root(&u->cfg, cfg_idx);
     if (ok) {
         ui_save_config(u);
@@ -2670,6 +2722,26 @@ static bool ui_on_key(Ui *u, uint16_t vk) {
         return true;
     }
 
+    if (!inline_edit && u->page == PAGE_SETTINGS && u->sel < u->n_cfg_rows &&
+        keybind_matches(u->cfg.hk_new, mods, vk)) {
+        SettingId sid = (SettingId)u->cfg_rows[u->sel].tag;
+        if (is_hotkey_setting(sid)) {
+            u->suppress_char = true;
+            ui_start_hk_capture(u, sid, true);
+            return true;
+        }
+    }
+
+    if (!inline_edit && !has_sel && u->page == PAGE_SETTINGS && u->sel < u->n_cfg_rows &&
+        keybind_matches(u->cfg.hk_delete, mods, vk)) {
+        SettingId sid = (SettingId)u->cfg_rows[u->sel].tag;
+        if (is_hotkey_setting(sid)) {
+            u->suppress_char = true;
+            ui_pop_selected_hotkey(u, sid);
+            return true;
+        }
+    }
+
     if (!inline_edit && is_subpage(u->page) && keybind_matches(u->cfg.hk_new, mods, vk)) {
         u->suppress_char = true;
         ui_start_add_item(u);
@@ -2683,7 +2755,7 @@ static bool ui_on_key(Ui *u, uint16_t vk) {
     }
 
     if (u->page == PAGE_SEARCH) {
-        if (u->cfg.hk_quick_mods != 0 && mods == u->cfg.hk_quick_mods && vk >= '1' && vk <= '9') {
+        if (quick_mods_matches(&u->cfg, mods) && vk >= '1' && vk <= '9') {
             size_t idx = (size_t)(vk - '1');
             if (idx < u->items.len) {
                 u->suppress_char = true;
@@ -2715,6 +2787,7 @@ static bool ui_on_key(Ui *u, uint16_t vk) {
             u->suppress_char = true;
             if (u->sel < u->items.len) {
                 const ResultItem *it = &u->items.items[u->sel];
+                if (it->kind == KIND_COMMAND && is_configure_target(it->target, it->target_len)) return true;
                 config_add_hidden(&u->cfg, it->title, it->title_len, it->target, it->target_len);
                 ui_refresh(u, false);
                 ui_redraw(u);
@@ -2913,6 +2986,12 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_APP_SHOW:
             if (!u->picker_open) ui_show(u);
+            return 0;
+        case WM_APP_SETTINGS:
+            if (!u->picker_open) {
+                ui_show(u);
+                ui_enter_page(u, PAGE_SETTINGS, 0, 0);
+            }
             return 0;
         case WM_APP_QUIT:
             DestroyWindow(hwnd);
@@ -3201,7 +3280,7 @@ bool ui_signal_running(UINT msg) {
     return true;
 }
 
-void ui_run(bool show_now) {
+void ui_run(int start_mode) {
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     if (u32) {
         PFN_SetDpiCtx fn = (PFN_SetDpiCtx)(void *)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
@@ -3211,7 +3290,8 @@ void ui_run(bool show_now) {
     HANDLE mutex = CreateMutexW(NULL, TRUE, L"Local\\Lyaris.Spotlight.Instance");
     DWORD err = GetLastError();
     if (err == ERROR_ALREADY_EXISTS || (!mutex && err == ERROR_ACCESS_DENIED)) {
-        if (show_now) ui_signal_running(WM_APP_SHOW);
+        if (start_mode == 1) ui_signal_running(WM_APP_SHOW);
+        else if (start_mode == 2) ui_signal_running(WM_APP_SETTINGS);
         if (mutex) CloseHandle(mutex);
         return;
     }
@@ -3249,6 +3329,7 @@ void ui_run(bool show_now) {
     UINT wm_tc = RegisterWindowMessageW(L"TaskbarCreated");
     ChangeWindowMessageFilterEx(hwnd, WM_APP_SHOW, MSGFLT_ALLOW, NULL);
     ChangeWindowMessageFilterEx(hwnd, WM_APP_QUIT, MSGFLT_ALLOW, NULL);
+    ChangeWindowMessageFilterEx(hwnd, WM_APP_SETTINGS, MSGFLT_ALLOW, NULL);
     if (wm_tc != 0) ChangeWindowMessageFilterEx(hwnd, wm_tc, MSGFLT_ALLOW, NULL);
 
     u->hwnd = hwnd;
@@ -3284,7 +3365,7 @@ void ui_run(bool show_now) {
     sync_startup_task(u->cfg.start_at_login, u->exe, hwnd);
     if (u->cfg.disable_windows_start) ui_apply_windows_start(u, true);
 
-    if (!hotkey_install(hwnd, u->cfg.hotkey_mods, u->cfg.hotkey_vk)) {
+    if (!hotkey_install(hwnd, u->cfg.open_hks, u->cfg.n_open_hks)) {
         WBuf msg = {0};
         wb_push_wstr(&msg, L"Lyaris couldn't register ");
         utf8_to_wbuf(u->cfg.hotkey_label, strlen(u->cfg.hotkey_label), &msg);
@@ -3293,7 +3374,8 @@ void ui_run(bool show_now) {
         wb_free(&msg);
     }
 
-    if (show_now) ui_show(u);
+    if (start_mode == 1) ui_show(u);
+    else if (start_mode == 2) { ui_show(u); ui_enter_page(u, PAGE_SETTINGS, 0, 0); }
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0) {
