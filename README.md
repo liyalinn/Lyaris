@@ -70,7 +70,7 @@ Open **Configure** directly inside Lyaris.
 | `Custom Commands` | `40` | `Name \| aliases = command` (`@` hides console) |
 | `Hidden Items` | `0` | File picker list |
 
-> **`Disable Windows Start`:** Requires admin (one-time UAC prompt). Disables `WSearch` system-wide (affecting File Explorer/Outlook search), sets registry policies to prevent `StartMenuExperienceHost.exe` and `SearchHost.exe` from launching (and stops them), and injects `lyaris_tb.dll` into `explorer.exe` to hide the Start button.
+> **`Disable Windows Start`:** Requires admin (UAC prompt). Disables `WSearch`, sets registry policies to prevent `StartMenuExperienceHost.exe` and `SearchHost.exe` from launching, and injects `lyaris_tb.dll` into `explorer.exe` to hide the Start button.
 
 ## Build
 
