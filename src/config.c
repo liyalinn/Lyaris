@@ -54,8 +54,19 @@ bool shell_policy_any_set(void) {
 }
 
 int helper_shell_policy(int argc, wchar_t **argv) {
+    static const wchar_t *const kWsKey = L"SYSTEM\\CurrentControlSet\\Services\\WSearch";
+    static const wchar_t *const kLyKey = L"Software\\Lyaris";
     bool disable = !(argc > 1 && _wcsicmp(argv[1], L"off") == 0);
     if (disable) {
+        uint32_t saved = 0;
+        if (!reg_dword(HKEY_CURRENT_USER, kLyKey, L"PrevWSearchStart", &saved)) {
+            uint32_t cur_s = 2, cur_d = 0;
+            if (reg_dword(HKEY_LOCAL_MACHINE, kWsKey, L"Start", &cur_s)) {
+                reg_dword(HKEY_LOCAL_MACHINE, kWsKey, L"DelayedAutostart", &cur_d);
+                reg_set_dword(HKEY_CURRENT_USER, kLyKey, L"PrevWSearchStart", cur_s);
+                reg_set_dword(HKEY_CURRENT_USER, kLyKey, L"PrevWSearchDelayed", cur_d);
+            }
+        }
         for (size_t i = 0; i < sizeof(kShellPolicies) / sizeof(kShellPolicies[0]); i++) {
             reg_set_dword(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name, kShellPolicies[i].val);
         }
@@ -69,10 +80,23 @@ int helper_shell_policy(int argc, wchar_t **argv) {
         for (size_t i = 0; i < sizeof(kShellPolicies) / sizeof(kShellPolicies[0]); i++) {
             reg_del_value(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name);
         }
-        const wchar_t *a1[] = { L"config", L"WSearch", L"start=", L"delayed-auto" };
-        const wchar_t *a2[] = { L"start", L"WSearch" };
-        run_quiet(L"sc.exe", a1, 4);
-        run_quiet(L"sc.exe", a2, 2);
+        uint32_t prev_s = 2, prev_d = 1;
+        if (reg_dword(HKEY_CURRENT_USER, kLyKey, L"PrevWSearchStart", &prev_s)) {
+            prev_d = 0;
+            reg_dword(HKEY_CURRENT_USER, kLyKey, L"PrevWSearchDelayed", &prev_d);
+        }
+        if (prev_s != 4) {
+            const wchar_t *mode = prev_s == 3 ? L"demand" : (prev_d ? L"delayed-auto" : L"auto");
+            const wchar_t *a1[] = { L"config", L"WSearch", L"start=", mode };
+            run_quiet(L"sc.exe", a1, 4);
+            if (prev_s == 2) {
+                const wchar_t *a2[] = { L"start", L"WSearch" };
+                run_quiet(L"sc.exe", a2, 2);
+            }
+        }
+        reg_del_value(HKEY_CURRENT_USER, kLyKey, L"PrevWSearchStart");
+        reg_del_value(HKEY_CURRENT_USER, kLyKey, L"PrevWSearchDelayed");
+        RegDeleteKeyW(HKEY_CURRENT_USER, kLyKey);
     }
     return 0;
 }
@@ -785,11 +809,8 @@ void config_parse(Config *c, const char *text, size_t len) {
                 memcpy(nb, ns, fl); nb[fl] = 0;
                 int64_t n = 0;
                 if (parse_i64(nb, &n)) {
-                    if (key[0] == 'w') {
-                        c->width = (uint16_t)(n < 15 ? 15 : (n > 100 ? 100 : n));
-                    } else {
-                        c->height = (uint16_t)(n < 20 ? 20 : (n > 100 ? 100 : n));
-                    }
+                    uint16_t clamped = (uint16_t)(n < 15 ? 15 : (n > 100 ? 100 : n));
+                    if (key[0] == 'w') c->width = clamped; else c->height = clamped;
                 }
             }
         } else if (strcmp(key, "pos_x") == 0 || strcmp(key, "pos_y") == 0) {
@@ -1386,74 +1407,22 @@ static void decode_mb_to_wbuf(UINT cp, const uint8_t *data, size_t len, WBuf *ou
     }
 }
 
-static bool task_xml_matches(const WBuf *qxml, const WBuf *want1, const WBuf *want2, bool elevated) {
+static bool task_xml_matches(const WBuf *qxml, const WBuf *want1, const WBuf *want2) {
     static const uint16_t kLvl[] = L"<runlevel>highestavailable</runlevel>";
     bool cmd_ok = wcs_contains_ci(qxml->data, qxml->len, want1->data, want1->len) ||
                   wcs_contains_ci(qxml->data, qxml->len, want2->data, want2->len);
-    bool lvl_ok = !elevated || wcs_contains_ci(qxml->data, qxml->len, kLvl, (sizeof(kLvl) / sizeof(kLvl[0])) - 1);
+    bool lvl_ok = wcs_contains_ci(qxml->data, qxml->len, kLvl, (sizeof(kLvl) / sizeof(kLvl[0])) - 1);
     return cmd_ok && lvl_ok;
 }
 
-static DWORD WINAPI sync_task_thread(LPVOID param) {
-    SyncTaskArgs *a = (SyncTaskArgs *)param;
-    const wchar_t *qargs[] = { L"/Query", L"/TN", L"Lyaris", L"/XML" };
-    DWORD code = 1;
-    ByteBuf qout = {0};
-    bool ran = run_capture_stdout(L"schtasks.exe", qargs, 4, &code, &qout);
-    bool exists = ran && code == 0;
-
-    if (!a->enabled) {
-        if (exists) {
-            const wchar_t *dargs[] = { L"/Delete", L"/F", L"/TN", L"Lyaris" };
-            run_quiet(L"schtasks.exe", dargs, 4);
-        }
-        goto done;
-    }
-
-    bool elevated = is_elevated();
+static bool create_startup_task_xml(const wchar_t *exe) {
     WBuf exe_esc = {0};
-    xml_escape_w(&exe_esc, a->exe);
-
-    if (exists && qout.len > 0) {
-        WBuf want1 = {0}, want2 = {0}, qxml = {0};
-        wb_push_wstr(&want1, L"<command>\"");
-        wb_push_slice(&want1, exe_esc.data, exe_esc.len);
-        wb_push_wstr(&want1, L"\"</command>");
-        wb_push_wstr(&want2, L"<command>");
-        wb_push_slice(&want2, exe_esc.data, exe_esc.len);
-        wb_push_wstr(&want2, L"</command>");
-
-        bool matched = false;
-        if (qout.len >= 2 && qout.data[0] == 0xFF && qout.data[1] == 0xFE) {
-            wb_push_slice(&qxml, (const uint16_t *)(qout.data + 2), (qout.len - 2) / 2);
-            matched = task_xml_matches(&qxml, &want1, &want2, elevated);
-        } else if (qout.len >= 4 && qout.data[1] == 0 && qout.data[3] == 0) {
-            wb_push_slice(&qxml, (const uint16_t *)qout.data, qout.len / 2);
-            matched = task_xml_matches(&qxml, &want1, &want2, elevated);
-        } else if (qout.len >= 3 && qout.data[0] == 0xEF && qout.data[1] == 0xBB && qout.data[2] == 0xBF) {
-            utf8_to_wbuf((const char *)qout.data + 3, qout.len - 3, &qxml);
-            matched = task_xml_matches(&qxml, &want1, &want2, elevated);
-        } else {
-            decode_mb_to_wbuf(CP_OEMCP, qout.data, qout.len, &qxml);
-            matched = task_xml_matches(&qxml, &want1, &want2, elevated);
-            if (!matched && GetACP() != GetOEMCP()) {
-                decode_mb_to_wbuf(CP_ACP, qout.data, qout.len, &qxml);
-                matched = task_xml_matches(&qxml, &want1, &want2, elevated);
-            }
-        }
-        wb_free(&qxml);
-        wb_free(&want1);
-        wb_free(&want2);
-        if (matched) {
-            wb_free(&exe_esc);
-            goto done;
-        }
-    }
+    xml_escape_w(&exe_esc, exe);
 
     wchar_t dom[128] = {0}, usr[128] = {0};
     DWORD dn = GetEnvironmentVariableW(L"USERDOMAIN", dom, 128);
     DWORD un = GetEnvironmentVariableW(L"USERNAME", usr, 128);
-    if (un == 0 || un >= 128) { wb_free(&exe_esc); goto done; }
+    if (un == 0 || un >= 128) { wb_free(&exe_esc); return false; }
     WBuf full_user = {0};
     if (dn > 0 && dn < 128) { wb_push_slice(&full_user, (const uint16_t *)dom, dn); wb_push_char(&full_user, L'\\'); }
     wb_push_slice(&full_user, (const uint16_t *)usr, un);
@@ -1469,11 +1438,10 @@ static DWORD WINAPI sync_task_thread(LPVOID param) {
         L"<RegistrationInfo><Description>Starts Lyaris launcher on sign-in.</Description></RegistrationInfo>\r\n  "
         L"<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>");
     wb_push_slice(&xml, user_esc.data, user_esc.len);
-    wb_push_wstr(&xml, L"</UserId></LogonTrigger></Triggers>\r\n  "
-                       L"<Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType>");
-    if (elevated) wb_push_wstr(&xml, L"<RunLevel>HighestAvailable</RunLevel>");
     wb_push_wstr(&xml,
-        L"</Principal></Principals>\r\n  "
+        L"</UserId></LogonTrigger></Triggers>\r\n  "
+        L"<Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType>"
+        L"<RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n  "
         L"<Settings>\r\n    "
         L"<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n    "
         L"<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n    "
@@ -1485,11 +1453,12 @@ static DWORD WINAPI sync_task_thread(LPVOID param) {
     wb_push_slice(&xml, exe_esc.data, exe_esc.len);
     wb_push_wstr(&xml, L"&quot;</Command><Arguments>--background</Arguments></Exec></Actions>\r\n</Task>\r\n");
 
+    bool ok = false;
     WBuf tmp = {0};
     if (local_dir(&tmp) && wb_push_wstr(&tmp, L"\\lyaris_task.xml")) {
         if (write_file_atomic((const wchar_t *)tmp.data, xml.data, xml.len * sizeof(uint16_t))) {
             const wchar_t *cargs[] = { L"/Create", L"/F", L"/TN", L"Lyaris", L"/XML", (const wchar_t *)tmp.data };
-            run_quiet(L"schtasks.exe", cargs, 6);
+            ok = run_quiet(L"schtasks.exe", cargs, 6);
             DeleteFileW((const wchar_t *)tmp.data);
         }
     }
@@ -1497,13 +1466,94 @@ static DWORD WINAPI sync_task_thread(LPVOID param) {
     wb_free(&xml);
     wb_free(&user_esc);
     wb_free(&exe_esc);
+    return ok;
+}
+
+int helper_startup(int argc, wchar_t **argv) {
+    bool enable = !(argc > 1 && _wcsicmp(argv[1], L"off") == 0);
+    if (!enable) {
+        const wchar_t *dargs[] = { L"/Delete", L"/F", L"/TN", L"Lyaris" };
+        return run_quiet(L"schtasks.exe", dargs, 4) ? 0 : 1;
+    }
+    WBuf exe = {0};
+    bool ok = current_exe_path(&exe) && create_startup_task_xml((const wchar_t *)exe.data);
+    wb_free(&exe);
+    return ok ? 0 : 1;
+}
+
+static DWORD WINAPI sync_task_thread(LPVOID param) {
+    SyncTaskArgs *a = (SyncTaskArgs *)param;
+    const wchar_t *qargs[] = { L"/Query", L"/TN", L"Lyaris", L"/XML" };
+    DWORD code = 1;
+    ByteBuf qout = {0};
+    bool ran = run_capture_stdout(L"schtasks.exe", qargs, 4, &code, &qout);
+    bool exists = ran && code == 0;
+    bool need_elev = false;
+
+    if (!a->enabled) {
+        if (exists) {
+            const wchar_t *dargs[] = { L"/Delete", L"/F", L"/TN", L"Lyaris" };
+            if (!run_quiet(L"schtasks.exe", dargs, 4) && !is_elevated()) need_elev = true;
+        }
+        goto done;
+    }
+
+    WBuf exe_esc = {0};
+    xml_escape_w(&exe_esc, a->exe);
+
+    if (exists && qout.len > 0) {
+        WBuf want1 = {0}, want2 = {0}, qxml = {0};
+        wb_push_wstr(&want1, L"<command>\"");
+        wb_push_slice(&want1, exe_esc.data, exe_esc.len);
+        wb_push_wstr(&want1, L"\"</command>");
+        wb_push_wstr(&want2, L"<command>");
+        wb_push_slice(&want2, exe_esc.data, exe_esc.len);
+        wb_push_wstr(&want2, L"</command>");
+
+        bool matched = false;
+        if (qout.len >= 2 && qout.data[0] == 0xFF && qout.data[1] == 0xFE) {
+            wb_push_slice(&qxml, (const uint16_t *)(qout.data + 2), (qout.len - 2) / 2);
+            matched = task_xml_matches(&qxml, &want1, &want2);
+        } else if (qout.len >= 4 && qout.data[1] == 0 && qout.data[3] == 0) {
+            wb_push_slice(&qxml, (const uint16_t *)qout.data, qout.len / 2);
+            matched = task_xml_matches(&qxml, &want1, &want2);
+        } else if (qout.len >= 3 && qout.data[0] == 0xEF && qout.data[1] == 0xBB && qout.data[2] == 0xBF) {
+            utf8_to_wbuf((const char *)qout.data + 3, qout.len - 3, &qxml);
+            matched = task_xml_matches(&qxml, &want1, &want2);
+        } else {
+            decode_mb_to_wbuf(CP_OEMCP, qout.data, qout.len, &qxml);
+            matched = task_xml_matches(&qxml, &want1, &want2);
+            if (!matched && GetACP() != GetOEMCP()) {
+                decode_mb_to_wbuf(CP_ACP, qout.data, qout.len, &qxml);
+                matched = task_xml_matches(&qxml, &want1, &want2);
+            }
+        }
+        wb_free(&qxml);
+        wb_free(&want1);
+        wb_free(&want2);
+        if (matched) {
+            wb_free(&exe_esc);
+            goto done;
+        }
+    }
+    wb_free(&exe_esc);
+
+    if (is_elevated()) {
+        create_startup_task_xml(a->exe);
+    } else {
+        need_elev = true;
+    }
 
 done:
     bb_free(&qout);
     HWND notify = a->notify_hwnd;
+    bool enabled = a->enabled;
     free(a->exe);
     free(a);
-    if (notify) PostMessageW(notify, WM_APP_TRIM, 0, 0);
+    if (notify) {
+        if (need_elev) PostMessageW(notify, WM_APP_SYNC_TASK, enabled ? 1u : 0u, 0);
+        else PostMessageW(notify, WM_APP_TRIM, 0, 0);
+    }
     return 0;
 }
 
@@ -1513,7 +1563,7 @@ void sync_startup_task(bool enabled, const wchar_t *exe, HWND notify_hwnd) {
     a->enabled = enabled;
     a->exe = xwcsdup_n((const uint16_t *)exe, wcslen(exe));
     a->notify_hwnd = notify_hwnd;
-    HANDLE h = CreateThread(NULL, 64 * 1024, sync_task_thread, a, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    HANDLE h = CreateThread(NULL, 256 * 1024, sync_task_thread, a, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (h) CloseHandle(h);
     else { free(a->exe); free(a); }
 }

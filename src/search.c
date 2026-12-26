@@ -3,7 +3,7 @@
 #include <string.h>
 
 #define MAX_ROWS 11
-#define TOP_K    32
+#define TOP_K    64
 
 #define GLYPH_SETTINGS 0xE713u
 #define GLYPH_POWER    0xE7E8u
@@ -301,6 +301,8 @@ typedef struct {
 
 typedef struct {
     const FileIndex *fi;
+    const History *history;
+    uint64_t now;
     const uint8_t *q8;
     size_t qlen;
     uint32_t qmask;
@@ -325,7 +327,16 @@ static void scan_range(ScanTask *t) {
         uint16_t days = fi->entries[i].meta & ~DIR_BIT;
         uint16_t age = t->today > days ? (uint16_t)(t->today - days) : 0;
         int32_t rec = age <= 2 ? 300 : (age <= 14 ? 180 : (age <= 90 ? 60 : 0));
-        s += rec;
+        uint32_t d = fi_depth(fi, i);
+        uint32_t deep_d = d > 2 ? (d - 2 > 8 ? 8 : d - 2) : 0;
+        int32_t hist = 0;
+        if (t->history && history_knows_name(t->history, nm, nl)) {
+            WBuf fp = {0};
+            fi_full_path(fi, i, &fp);
+            hist = history_boost(t->history, fp.data, fp.len, t->now);
+            wb_free(&fp);
+        }
+        s = s + rec - (int32_t)deep_d * 60 + hist;
 
         size_t lo = 0, hi = nt;
         while (lo < hi) {
@@ -338,7 +349,7 @@ static void scan_range(ScanTask *t) {
             t->top[lo] = (FileHit){ s, i };
             if (nt < TOP_K) nt++;
             else {
-                int32_t nf = t->top[TOP_K - 1].score - 300 - 2000;
+                int32_t nf = t->top[TOP_K - 1].score - 300 - 2250;
                 if (nf > floor_s) floor_s = nf;
             }
         }
@@ -356,7 +367,8 @@ static int cmp_file_hit_desc(const void *a, const void *b) {
     return sa < sb ? 1 : (sa > sb ? -1 : 0);
 }
 
-static size_t scan_files(const FileIndex *fi, const uint8_t *q8, size_t qlen,
+static size_t scan_files(const FileIndex *fi, const History *history, uint64_t now,
+                         const uint8_t *q8, size_t qlen,
                          uint32_t qmask, int32_t min_s, uint16_t today, FileHit *out_hits) {
     size_t n = fi->n_entries;
     if (n == 0) return 0;
@@ -370,7 +382,8 @@ static size_t scan_files(const FileIndex *fi, const uint8_t *q8, size_t qlen,
     }
     if (n_threads == 1) {
         ScanTask task;
-        task.fi = fi; task.q8 = q8; task.qlen = qlen; task.qmask = qmask;
+        task.fi = fi; task.history = history; task.now = now;
+        task.q8 = q8; task.qlen = qlen; task.qmask = qmask;
         task.min_score = min_s; task.today = today; task.start = 0; task.end = n; task.n_top = 0;
         scan_range(&task);
         memcpy(out_hits, task.top, task.n_top * sizeof(FileHit));
@@ -384,8 +397,8 @@ static size_t scan_files(const FileIndex *fi, const uint8_t *q8, size_t qlen,
         size_t st = i * chunk;
         size_t en = st + chunk;
         if (en > n) en = n;
-        tasks[i] = (ScanTask){ fi, q8, qlen, qmask, min_s, today, st, en, {{0}}, 0 };
-        threads[i] = (i > 0) ? CreateThread(NULL, 64 * 1024, scan_worker, &tasks[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL) : NULL;
+        tasks[i] = (ScanTask){ fi, history, now, q8, qlen, qmask, min_s, today, st, en, {{0}}, 0 };
+        threads[i] = (i > 0) ? CreateThread(NULL, 256 * 1024, scan_worker, &tasks[i], STACK_SIZE_PARAM_IS_A_RESERVATION, NULL) : NULL;
     }
 
     scan_range(&tasks[0]);
@@ -466,6 +479,7 @@ static const char *strip_http_pfx(const char *s, size_t len, size_t *out_len) {
 
 void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultList *out) {
     result_list_free(out);
+    size_t max_rows = cx->max_rows > 0 ? cx->max_rows : MAX_ROWS;
 
     size_t qs_a = 0, qs_b = qlen;
     while (qs_a < qs_b && (query[qs_a] == L' ' || query[qs_a] == L'\t')) qs_a++;
@@ -475,7 +489,7 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
 
     if (q16_len == 0) {
         const Favorites *favs = cx->favorites;
-        for (size_t rank = 0; rank < favs->n_items && out->len < MAX_ROWS; rank++) {
+        for (size_t rank = 0; rank < favs->n_items && out->len < max_rows; rank++) {
             const FavRec *e = &favs->items[rank];
             const uint8_t *raw = favs->pool.data + e->off;
             WBuf target16 = {0};
@@ -654,8 +668,9 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
                     }
                 }
                 if (!dup_app) {
+                    int32_t cscore = best + 200 + history_boost(cx->history, gw.data, gw.len, now);
                     rl_push(&cmds, make_item_w(KIND_COMMAND, tw.data, tw.len, gw.data, gw.len,
-                                               NO_ICON, cmd_glyph(c->title, c->target), fr, best + 200));
+                                               NO_ICON, cmd_glyph(c->title, c->target), fr, cscore));
                 }
                 wb_free(&tw);
                 wb_free(&gw);
@@ -665,30 +680,19 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
         if (cmds.len > 1) qsort(cmds.items, cmds.len, sizeof(ResultItem), cmp_item_score_desc);
     }
 
+    size_t app_cap = max_rows <= MAX_ROWS ? 6 : (max_rows * 6 + MAX_ROWS - 1) / MAX_ROWS;
+    size_t cmd_cap = max_rows <= MAX_ROWS ? 5 : (max_rows * 5 + MAX_ROWS - 1) / MAX_ROWS;
+    size_t file_cap = max_rows <= MAX_ROWS ? 6 : (max_rows * 6 + MAX_ROWS - 1) / MAX_ROWS;
+
     ResultList files = {0};
     if (cx->files && q8_len >= 2) {
         int32_t min_s = q8_len < 3 ? 7001 : 4000;
         uint16_t today = today_days();
         uint32_t qmask = fi_char_mask(q8, q8_len);
         FileHit hits[TOP_K];
-        size_t nh = scan_files(cx->files, q8, q8_len, qmask, min_s, today, hits);
-        for (size_t i = 0; i < nh; i++) {
-            size_t idx = hits[i].idx;
-            uint32_t d = fi_depth(cx->files, idx);
-            uint32_t deep_d = d > 2 ? (d - 2 > 8 ? 8 : d - 2) : 0;
-            int32_t hist = 0;
-            uint16_t nl = 0;
-            const uint8_t *nm = fi_name(cx->files, idx, &nl);
-            if (history_knows_name(cx->history, nm, nl)) {
-                WBuf fp = {0};
-                fi_full_path(cx->files, idx, &fp);
-                hist = history_boost(cx->history, fp.data, fp.len, now);
-                wb_free(&fp);
-            }
-            hits[i].score = hits[i].score - (int32_t)deep_d * 60 + hist;
-        }
-        if (nh > 1) qsort(hits, nh, sizeof(FileHit), cmp_file_hit_desc);
-        for (size_t i = 0; i < nh && files.len < 7; i++) {
+        size_t nh = scan_files(cx->files, cx->history, now, q8, q8_len, qmask, min_s, today, hits);
+        size_t flim = file_cap + 1;
+        for (size_t i = 0; i < nh && files.len < flim; i++) {
             size_t idx = hits[i].idx;
             bool dir = (cx->files->entries[idx].meta & DIR_BIT) != 0;
             ItemKind kind = dir ? KIND_FOLDER : KIND_FILE;
@@ -747,7 +751,7 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
 
     if (fav_hits.len > 1) qsort(fav_hits.items, fav_hits.len, sizeof(ResultItem), cmp_item_fav_rank);
     for (size_t i = 0; i < fav_hits.len; i++) {
-        if (out->len < MAX_ROWS) rl_push(out, fav_hits.items[i]);
+        if (out->len < max_rows) rl_push(out, fav_hits.items[i]);
         else { free(fav_hits.items[i].title); free(fav_hits.items[i].target); }
     }
     free(fav_hits.items);
@@ -765,10 +769,10 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
         else if (best_k == 2) { rl_push(out, r_files.items[0]); f_off = 1; }
     }
 
-    size_t budget = out->len < MAX_ROWS ? MAX_ROWS - out->len : 0;
-    size_t n_apps = (r_apps.len - a_off) < 6 ? (r_apps.len - a_off) : 6;
-    size_t n_cmds = (r_cmds.len - c_off) < 5 ? (r_cmds.len - c_off) : 5;
-    size_t n_files = (r_files.len - f_off) < 6 ? (r_files.len - f_off) : 6;
+    size_t budget = out->len < max_rows ? max_rows - out->len : 0;
+    size_t n_apps = (r_apps.len - a_off) < app_cap ? (r_apps.len - a_off) : app_cap;
+    size_t n_cmds = (r_cmds.len - c_off) < cmd_cap ? (r_cmds.len - c_off) : cmd_cap;
+    size_t n_files = (r_files.len - f_off) < file_cap ? (r_files.len - f_off) : file_cap;
     while (n_cmds + n_apps + n_files > budget) {
         if (n_files >= n_apps && n_files >= n_cmds && n_files > 0) n_files--;
         else if (n_apps >= n_cmds && n_apps > 0) n_apps--;

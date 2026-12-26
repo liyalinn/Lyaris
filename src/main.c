@@ -148,7 +148,7 @@ bool hotkey_install(HWND hwnd, uint32_t mods, uint32_t vk) {
 
     HookInit init = { CreateEventW(NULL, TRUE, FALSE, NULL), false };
     if (!init.ready_evt) return false;
-    HANDLE th = CreateThread(NULL, 64 * 1024, hk_thread_proc, &init, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    HANDLE th = CreateThread(NULL, 256 * 1024, hk_thread_proc, &init, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     bool ok = false;
     if (th) {
         WaitForSingleObject(init.ready_evt, INFINITE);
@@ -285,8 +285,13 @@ static int helper_uninstall(void) {
             bb_free(&raw);
         }
         p.len = 0;
-        if (wb_push_slice(&p, loc.data, loc.len) && wb_push_wstr(&p, L"\\lyaris_tb.dll")) {
-            if (GetFileAttributesW((const wchar_t *)p.data) != INVALID_FILE_ATTRIBUTES) need_tb = true;
+        if (wb_push_slice(&p, loc.data, loc.len) && wb_push_wstr(&p, L"\\lyaris_tb*.dll")) {
+            WIN32_FIND_DATAW fd;
+            HANDLE fh = FindFirstFileW((const wchar_t *)p.data, &fd);
+            if (fh != INVALID_HANDLE_VALUE) {
+                need_tb = true;
+                FindClose(fh);
+            }
         }
         wb_free(&p);
     }
@@ -336,6 +341,7 @@ static int helper_uninstall(void) {
 
     if (loc.len > 0) delete_dir_tree_w((const wchar_t *)loc.data);
     if (roam.len > 0) delete_dir_tree_w((const wchar_t *)roam.data);
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Lyaris");
 
     size_t slash = exe.len;
     while (slash > 0 && exe.data[slash - 1] != L'\\' && exe.data[slash - 1] != L'/') slash--;
@@ -349,19 +355,17 @@ static int helper_uninstall(void) {
         }
     }
 
+    SetEnvironmentVariableW(L"LY_EXE", (const wchar_t *)exe.data);
+    if (loc.len > 0) SetEnvironmentVariableW(L"LY_LOC", (const wchar_t *)loc.data);
     WBuf cmd = {0};
-    wb_push_wstr(&cmd, L"cmd.exe /c \"ping 127.0.0.1 -n 2 >nul & del /f /q \"");
-    wb_push_slice(&cmd, exe.data, exe.len);
-    wb_push_wstr(&cmd, L"\"");
-    if (loc.len > 0) {
-        wb_push_wstr(&cmd, L" & rmdir /s /q \"");
-        wb_push_slice(&cmd, loc.data, loc.len);
-        wb_push_wstr(&cmd, L"\" 2>nul");
-    }
+    wb_push_wstr(&cmd, L"cmd.exe /d /c \"ping 127.0.0.1 -n 2 >nul & del /f /q \"%LY_EXE%\"");
+    if (loc.len > 0) wb_push_wstr(&cmd, L" & rmdir /s /q \"%LY_LOC%\" 2>nul");
     if (rm_parent) {
-        wb_push_wstr(&cmd, L" & rmdir \"");
-        wb_push_slice(&cmd, exe.data, slash - 1);
-        wb_push_wstr(&cmd, L"\" 2>nul");
+        WBuf pdir = {0};
+        wb_push_slice(&pdir, exe.data, slash - 1);
+        SetEnvironmentVariableW(L"LY_DIR", (const wchar_t *)pdir.data);
+        wb_free(&pdir);
+        wb_push_wstr(&cmd, L" & rmdir \"%LY_DIR%\" 2>nul");
     }
     wb_push_wstr(&cmd, L"\"");
 
@@ -407,6 +411,8 @@ void WINAPI LyarisEntry(void) {
             rc = helper_taskbar(sub_argc, sub_argv);
         } else if (_wcsicmp(sub_argv[0], L"--shell-policy") == 0) {
             rc = helper_shell_policy(sub_argc, sub_argv);
+        } else if (_wcsicmp(sub_argv[0], L"--startup") == 0) {
+            rc = helper_startup(sub_argc, sub_argv);
         } else if (_wcsicmp(sub_argv[0], L"--quit") == 0) {
             ui_signal_running(WM_APP_QUIT);
         } else if (_wcsicmp(sub_argv[0], L"--uninstall") == 0) {

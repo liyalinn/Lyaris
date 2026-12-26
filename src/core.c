@@ -150,6 +150,13 @@ static inline int word_start(const uint8_t *s, int i) {
     return 0;
 }
 
+static inline int is_cjk_cp(uint32_t cp) {
+    return (cp >= 0x3040u && cp <= 0x30FFu) ||
+           (cp >= 0x3400u && cp <= 0x4DBFu) ||
+           (cp >= 0x4E00u && cp <= 0x9FFFu) ||
+           (cp >= 0xAC00u && cp <= 0xD7AFu);
+}
+
 static __attribute__((noinline, cold)) int32_t fz_fuzzy_utf8(const uint8_t *q, int qlen, const uint8_t *b, const uint8_t *s, int n, int lenpen) {
     uint32_t qc[64], bc[MAXN];
     uint8_t ws_b[MAXN], ws_c[MAXN];
@@ -157,6 +164,7 @@ static __attribute__((noinline, cold)) int32_t fz_fuzzy_utf8(const uint8_t *q, i
     if (qcn < 2) return 0;
     for (int i = 0; i < n; i++) ws_b[i] = (uint8_t)word_start(s, i);
     int bcn = utf8_to_cps(b, n, bc, ws_b, ws_c, MAXN);
+    for (int i = 0; i < bcn; i++) if (is_cjk_cp(bc[i])) ws_c[i] = 1;
     int qi = 0;
     for (int i = 0; i < bcn && qi < qcn; i++) if (bc[i] == qc[qi]) qi++;
     if (qi < qcn) return 0;

@@ -22,6 +22,7 @@
 #define WM_APP_QUIT       (WM_APP + 4)
 #define WM_APP_TRIM       (WM_APP + 5)
 #define WM_APP_PICK_DONE  (WM_APP + 6)
+#define WM_APP_SYNC_TASK  (WM_APP + 7)
 
 #define LYARIS_CLASS L"LyarisSpotlight"
 
@@ -252,6 +253,7 @@ void format_mods_raw(uint8_t mods, char *buf, size_t cap);
 void format_hk_display(const char *raw, char *buf, size_t cap);
 
 void sync_startup_task(bool enabled, const wchar_t *exe, HWND notify_hwnd);
+int helper_startup(int argc, wchar_t **argv);
 bool shell_policy_matches(bool disable);
 bool shell_policy_any_set(void);
 int helper_shell_policy(int argc, wchar_t **argv);
@@ -445,6 +447,7 @@ typedef struct {
     const History *history;
     const Favorites *favorites;
     const Config *cfg;
+    size_t max_rows;
 } SearchCtx;
 
 void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultList *out);

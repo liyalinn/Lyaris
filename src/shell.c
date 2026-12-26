@@ -738,11 +738,46 @@ int32_t sh_taskbar_start_btn(const uint16_t *dll_path_u, int32_t hide) {
 
 int helper_taskbar(int argc, wchar_t **argv) {
     int32_t hide = !(argc > 1 && _wcsicmp(argv[1], L"show") == 0);
+    WBuf dir = {0};
+    if (!local_dir(&dir)) { wb_free(&dir); return 1; }
+
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < kTaskbarDllRleLen; i++) {
+        h ^= kTaskbarDllRle[i];
+        h *= 16777619u;
+    }
+    static const wchar_t kHex[] = L"0123456789abcdef";
+    wchar_t fname[32];
+    memcpy(fname, L"lyaris_tb_", 10 * sizeof(wchar_t));
+    for (int i = 0; i < 8; i++) fname[10 + i] = kHex[(h >> (28 - i * 4)) & 0xFu];
+    memcpy(fname + 18, L".dll", 5 * sizeof(wchar_t));
+
+    WBuf pat = {0};
+    if (wb_push_slice(&pat, dir.data, dir.len) && wb_push_wstr(&pat, L"\\lyaris_tb*.dll")) {
+        WIN32_FIND_DATAW fd;
+        HANDLE fh = FindFirstFileW((const wchar_t *)pat.data, &fd);
+        if (fh != INVALID_HANDLE_VALUE) {
+            do {
+                if (_wcsicmp(fd.cFileName, fname) != 0) {
+                    WBuf old = {0};
+                    if (wb_push_slice(&old, dir.data, dir.len) && wb_push_char(&old, L'\\') && wb_push_wstr(&old, fd.cFileName)) {
+                        DeleteFileW((const wchar_t *)old.data);
+                    }
+                    wb_free(&old);
+                }
+            } while (FindNextFileW(fh, &fd));
+            FindClose(fh);
+        }
+    }
+    wb_free(&pat);
+
     WBuf dll = {0};
-    if (!local_dir(&dll) || !wb_push_wstr(&dll, L"\\lyaris_tb.dll")) {
+    if (!wb_push_slice(&dll, dir.data, dir.len) || !wb_push_char(&dll, L'\\') || !wb_push_wstr(&dll, fname)) {
         wb_free(&dll);
+        wb_free(&dir);
         return 1;
     }
+    wb_free(&dir);
 
     ByteBuf decoded = {0};
     if (!bb_reserve(&decoded, kTaskbarDllLen)) { wb_free(&dll); return 1; }

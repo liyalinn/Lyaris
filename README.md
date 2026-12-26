@@ -6,13 +6,13 @@ A minimal native application and file launcher for Windows 11 written in pure CR
 
 <img src="assets/preview.png" width="820" alt="Lyaris">
 
-Single `~140 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependencies
+Single `~141 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependencies
 
 </div>
 
 ## Size & RAM
 
-- **Binary:** `139.5 KB` single portable executable (5 core Win32 DLLs, zero CRT)
+- **Binary:** `140.5 KB` single portable executable (5 core Win32 DLLs, zero CRT)
 - **Config:** `%LOCALAPPDATA%\Lyaris\config.ini` (editable in-app via **Configure**)
 
 | Setup | Idle RAM | Background Processes |
@@ -48,7 +48,7 @@ Open **Configure** directly inside Lyaris.
 | `Backdrop` | `Glass` | `Glass`, `Acrylic`, `Mica`, `Solid` |
 | `Opacity` | `16%` | `0%` – `90%` |
 | `Width` | `28%` | `15%` – `100%` |
-| `Height` | `50%` | `20%` – `100%` |
+| `Height` | `50%` | `15%` – `100%` |
 | `Position X` | `0` | `-100` – `100` |
 | `Position Y` | `-56` | `-100` – `100` |
 | `Font` | `Bahnschrift` | 8 presets (or any installed font in `config.ini`) |
@@ -71,6 +71,8 @@ Open **Configure** directly inside Lyaris.
 | `Hidden Items` | `0` | File picker list |
 
 > **`Disable Windows Start`:** Requires admin (UAC prompt). Disables `WSearch`, sets registry policies to prevent `StartMenuExperienceHost.exe` and `SearchHost.exe` from launching, and injects `lyaris_tb.dll` into `explorer.exe` to hide the Start button.
+
+> **`Start at Login`:** Runs at highest privileges via Task Scheduler so Windows UIPI doesn't block the hotkey over elevated windows.
 
 ## Build
 

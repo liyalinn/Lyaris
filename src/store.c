@@ -409,7 +409,7 @@ void fi_full_path(const FileIndex *fi, size_t i, WBuf *out) {
     size_t root = (size_t)(p & ~ROOT_BIT);
     wb_push_slice(out, (const uint16_t *)fi->roots[root], fi->root_lens[root]);
     for (size_t k = len; k > 0; k--) {
-        wb_push_char(out, L'\\');
+        if (out->len == 0 || out->data[out->len - 1] != L'\\') wb_push_char(out, L'\\');
         uint16_t nl = 0;
         const uint8_t *nm = fi_name(fi, chain[k - 1], &nl);
         wtf8_decode(nm, nl, out);
@@ -515,7 +515,8 @@ static FileIndex *fi_scan(wchar_t *const *roots, const size_t *root_lens, size_t
         } else {
             wb_push_slice(&pat, (const uint16_t *)job.dir, job.dir_len);
         }
-        wb_push_wstr(&pat, L"\\*");
+        bool trailing_bs = (pat.len > 0 && pat.data[pat.len - 1] == L'\\');
+        wb_push_wstr(&pat, trailing_bs ? L"*" : L"\\*");
         HANDLE h = FindFirstFileExW((const wchar_t *)pat.data, FindExInfoBasic, &fd,
                                     FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
         if (h != INVALID_HANDLE_VALUE) {
@@ -563,12 +564,14 @@ static FileIndex *fi_scan(wchar_t *const *roots, const size_t *root_lens, size_t
                             }
                         }
                         if (qtail < qcap) {
-                            size_t slen = job.dir_len + 1 + n;
+                            bool need_bs = (job.dir_len == 0 || job.dir[job.dir_len - 1] != L'\\');
+                            size_t slen = job.dir_len + (need_bs ? 1 : 0) + n;
                             wchar_t *sub = (wchar_t *)malloc((slen + 1) * sizeof(wchar_t));
                             if (sub) {
                                 memcpy(sub, job.dir, job.dir_len * sizeof(wchar_t));
-                                sub[job.dir_len] = L'\\';
-                                memcpy(sub + job.dir_len + 1, fd.cFileName, n * sizeof(wchar_t));
+                                size_t coff = job.dir_len;
+                                if (need_bs) sub[coff++] = L'\\';
+                                memcpy(sub + coff, fd.cFileName, n * sizeof(wchar_t));
                                 sub[slen] = 0;
                                 queue[qtail++] = (ScanJob){ idx, sub, slen, (uint8_t)(job.depth + 1) };
                             }
@@ -620,11 +623,11 @@ static bool is_dir_w(const wchar_t *p) {
 static bool wcs_prefix_dir_ci(const wchar_t *s, size_t slen, const wchar_t *pfx, size_t plen) {
     if (slen < plen) return false;
     if (_wcsnicmp(s, pfx, plen) != 0) return false;
-    return slen == plen || s[plen] == L'\\';
+    return slen == plen || (plen > 0 && pfx[plen - 1] == L'\\') || s[plen] == L'\\';
 }
 
 static void add_root_dedup(wchar_t ***roots, size_t **lens, size_t *n, size_t *cap, const uint16_t *p, size_t plen) {
-    while (plen > 0 && p[plen - 1] == L'\\') plen--;
+    while (plen > 0 && p[plen - 1] == L'\\' && !(plen == 3 && p[1] == L':')) plen--;
     if (plen == 0) return;
     wchar_t *dup = xwcsdup_n(p, plen);
     if (!dup || !is_dir_w(dup)) { free(dup); return; }
@@ -831,7 +834,7 @@ Indexer *indexer_spawn(HWND notify_hwnd, const Config *cfg) {
         }
         init->n_extra = cfg->n_extra_roots;
     }
-    ix->thread = CreateThread(NULL, 128 * 1024, indexer_thread, init, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    ix->thread = CreateThread(NULL, 256 * 1024, indexer_thread, init, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     return ix;
 }
 

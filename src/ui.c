@@ -6,7 +6,6 @@
 #define TIMER_CARET     1u
 #define STRIP_ROWS      1
 #define MAX_TEXT        512
-#define MAX_VIS_ROWS    11
 #define SEARCH_HIST_MAX 32
 
 #define GLYPH_SETTINGS  0xE713u
@@ -47,6 +46,7 @@ typedef struct {
     int32_t side;
     int32_t icon;
     int32_t text_x;
+    size_t max_rows;
 } Metrics;
 
 static inline int32_t m_round(float v) {
@@ -57,14 +57,13 @@ static inline int32_t m_px(const Metrics *m, float v) {
     return m_round(v * m->s);
 }
 
-static Metrics metrics_new(RECT wa, uint16_t width_pct, uint16_t height_pct) {
+static Metrics metrics_new(RECT wa, uint32_t dpi, uint16_t width_pct, uint16_t height_pct) {
     int32_t ww = wa.right - wa.left;
     int32_t wh = wa.bottom - wa.top;
     if (ww < 640) ww = 1920;
     if (wh < 480) wh = 1032;
-    int32_t target_h = m_round((float)wh * ((float)height_pct / 100.0f));
-    float s = (float)target_h / 512.0f;
-    if (s < 0.45f) s = 0.45f;
+    if (dpi < 96) dpi = 96;
+    float s = (float)dpi / 96.0f;
     Metrics m;
     m.s = s;
     m.w = m_round((float)ww * ((float)width_pct / 100.0f));
@@ -75,22 +74,15 @@ static Metrics metrics_new(RECT wa, uint16_t width_pct, uint16_t height_pct) {
     m.row_h = m_round(40.0f * s);
     m.pad_top = m_round(6.0f * s);
     m.pad_bottom = m_round(8.0f * s);
-    int32_t total = m.input_h + m.pad_top + MAX_VIS_ROWS * m.row_h + m.pad_bottom;
-    if (total > wh) {
-        m.row_h = (int32_t)(40.0f * s);
-        total = m.input_h + m.pad_top + MAX_VIS_ROWS * m.row_h + m.pad_bottom;
-        if (total > wh) {
-            m.input_h -= (total - wh);
-            if (m.input_h < 24) m.input_h = 24;
-        }
-    }
-    if (height_pct >= 100) {
-        int32_t cur = m.input_h + m.pad_top + MAX_VIS_ROWS * m.row_h + m.pad_bottom;
-        if (cur < wh) m.input_h += (wh - cur);
-    }
     m.side = m_round(8.0f * s);
     m.icon = m_round(28.0f * s);
     m.text_x = m_round(52.0f * s);
+    int32_t target_h = m_round((float)wh * ((float)height_pct / 100.0f));
+    int32_t avail_h = target_h - m.input_h - m.pad_top - m.pad_bottom;
+    int32_t rows = m.row_h > 0 ? avail_h / m.row_h : 1;
+    if (rows < 1) rows = 1;
+    if (rows > 64) rows = 64;
+    m.max_rows = (size_t)rows;
     return m;
 }
 
@@ -702,9 +694,10 @@ static void ui_set_monitor_metrics(Ui *u, RECT wa, uint32_t dpi) {
                       (wa.bottom - wa.top) != (u->mon_work.bottom - u->mon_work.top);
     u->mon_work = wa;
     if (!sz_changed && dpi == u->dpi) return;
+    bool dpi_changed = (dpi != u->dpi);
     u->dpi = dpi;
-    u->m = metrics_new(u->mon_work, u->cfg.width, u->cfg.height);
-    ui_fonts_free(u);
+    u->m = metrics_new(u->mon_work, u->dpi, u->cfg.width, u->cfg.height);
+    if (dpi_changed) ui_fonts_free(u);
     ui_surfaces_free(u);
     u->win_h = 0;
 }
@@ -1046,22 +1039,24 @@ static inline size_t ui_total_logical_rows(const Ui *u) {
 }
 
 static inline size_t ui_visible_rows(const Ui *u) {
-    if (u->page == PAGE_SEARCH) return u->items.len;
-    return u->n_cfg_rows < MAX_VIS_ROWS ? u->n_cfg_rows : MAX_VIS_ROWS;
+    size_t cap = u->m.max_rows > 0 ? u->m.max_rows : 11;
+    if (u->page == PAGE_SEARCH) return u->items.len < cap ? u->items.len : cap;
+    return u->n_cfg_rows < cap ? u->n_cfg_rows : cap;
 }
 
 static void ui_clamp_scroll(Ui *u) {
     if (u->page == PAGE_SEARCH) { u->scroll_top = 0; return; }
+    size_t cap = u->m.max_rows > 0 ? u->m.max_rows : 11;
     size_t n_items = u->n_cfg_rows;
-    if (n_items <= MAX_VIS_ROWS) {
+    if (n_items <= cap) {
         u->scroll_top = 0;
         return;
     }
-    size_t max_top = n_items - MAX_VIS_ROWS;
+    size_t max_top = n_items - cap;
     if (u->scroll_top > max_top) u->scroll_top = max_top;
     if (u->sel < n_items) {
         if (u->sel < u->scroll_top) u->scroll_top = u->sel;
-        else if (u->sel >= u->scroll_top + MAX_VIS_ROWS) u->scroll_top = u->sel - MAX_VIS_ROWS + 1;
+        else if (u->sel >= u->scroll_top + cap) u->scroll_top = u->sel - cap + 1;
     }
 }
 
@@ -1083,7 +1078,7 @@ static void ui_layout(Ui *u) {
 static void ui_refresh(Ui *u, bool reset_sel) {
     if (u->page == PAGE_SEARCH) {
         FileIndex *fi = indexer_get(u->indexer);
-        SearchCtx cx = { u->apps, fi, &u->history, &u->favorites, &u->cfg };
+        SearchCtx cx = { u->apps, fi, &u->history, &u->favorites, &u->cfg, u->m.max_rows };
         search_run(u->text, u->text_len, &cx, &u->items);
         if (fi) fi_release(fi);
         u->scroll_top = 0;
@@ -1142,8 +1137,8 @@ static const wchar_t *ui_active_placeholder(const Ui *u, size_t *len_out) {
     if (u->editing_setting >= 0) {
         switch ((SettingId)u->editing_setting) {
             case SET_OPACITY:   s = L"0 - 90"; break;
-            case SET_WIDTH:     s = L"15 - 100"; break;
-            case SET_HEIGHT:    s = L"20 - 100"; break;
+            case SET_WIDTH:
+            case SET_HEIGHT:    s = L"15 - 100"; break;
             case SET_POS_X:
             case SET_POS_Y:     s = L"-100 - 100"; break;
             case SET_MAX_FILES: s = L"1000 - 2000000"; break;
@@ -1410,7 +1405,7 @@ static void ui_draw(const Ui *u, rs_surface *dst, int32_t off, int32_t bh) {
             }
         }
 
-        if (u->n_cfg_rows > MAX_VIS_ROWS && vis_count > 0) {
+        if (u->n_cfg_rows > u->m.max_rows && vis_count > 0) {
             int32_t track_y = ui_row_y(u, 0) + m_px(m, 4.0f);
             int32_t track_h = (int32_t)vis_count * m->row_h - m_px(m, 8.0f);
             int32_t thumb_h = (int32_t)((track_h * (int64_t)vis_count) / (int64_t)u->n_cfg_rows);
@@ -1516,7 +1511,7 @@ static void ui_launch_picker(Ui *u, bool folder, int32_t edit_idx) {
     ctx->proc = child;
     ctx->hwnd = u->hwnd;
     ctx->msg = WM_APP_PICK_DONE;
-    HANDLE th = CreateThread(NULL, 64 * 1024, child_wait_thread, ctx, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    HANDLE th = CreateThread(NULL, 256 * 1024, child_wait_thread, ctx, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!th) { CloseHandle(child); free(ctx); return; }
     CloseHandle(th);
 
@@ -1613,7 +1608,7 @@ static void ui_maybe_refresh_apps(Ui *u, bool force) {
     ctx->proc = child;
     ctx->hwnd = u->hwnd;
     ctx->msg = WM_APP_APPS_READY;
-    HANDLE th = CreateThread(NULL, 64 * 1024, child_wait_thread, ctx, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    HANDLE th = CreateThread(NULL, 256 * 1024, child_wait_thread, ctx, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (th) {
         CloseHandle(th);
         u->helper_running = true;
@@ -1971,7 +1966,7 @@ static bool ui_keybind_slot(Config *c, SettingId sid, char ***raw_out, Keybind *
 static void ui_apply_setting_effects(Ui *u, uint32_t fx) {
     ui_save_config(u);
     if (fx & FX_METRICS) {
-        u->m = metrics_new(u->mon_work, u->cfg.width, u->cfg.height);
+        u->m = metrics_new(u->mon_work, u->dpi, u->cfg.width, u->cfg.height);
         ui_surfaces_free(u);
         u->win_h = 0;
     }
@@ -2063,9 +2058,9 @@ static void ui_cycle_setting(Ui *u, SettingId sid, int dir) {
         }
         case SET_HEIGHT: {
             if (dir == 2) { ui_start_edit_setting(u, sid); return; }
-            static const int32_t kH[] = { 20, 30, 40, 50, 60, 75, 90, 100 };
+            static const int32_t kH[] = { 15, 25, 35, 50, 65, 80, 100 };
             c->height = (uint16_t)cycle_i32(kH, sizeof(kH) / sizeof(kH[0]), c->height, dir);
-            fx |= FX_METRICS | FX_FONTS | FX_POS;
+            fx |= FX_METRICS | FX_POS;
             break;
         }
         case SET_POS_X: {
@@ -2273,7 +2268,7 @@ static void ui_reset_selected_default(Ui *u) {
         case SET_BACKDROP:      c->backdrop = BACKDROP_GLASS; fx |= FX_THEME; break;
         case SET_OPACITY:       c->opacity = 16; if (c->backdrop == BACKDROP_GLASS) fx |= FX_THEME; break;
         case SET_WIDTH:         c->width = 28; fx |= FX_METRICS | FX_POS; break;
-        case SET_HEIGHT:        c->height = 50; fx |= FX_METRICS | FX_FONTS | FX_POS; break;
+        case SET_HEIGHT:        c->height = 50; fx |= FX_METRICS | FX_POS; break;
         case SET_POS_X:         c->pos_x = 0; fx |= FX_POS; break;
         case SET_POS_Y:         c->pos_y = -56; fx |= FX_POS; break;
         case SET_FONT:          config_set_str(&c->font, "Bahnschrift"); fx |= FX_FONTS; break;
@@ -2344,8 +2339,8 @@ static bool ui_commit_inline_edit(Ui *u) {
                 fx |= FX_METRICS | FX_POS;
                 break;
             case SET_HEIGHT:
-                c->height = (uint16_t)(val < 20 ? 20 : (val > 100 ? 100 : val));
-                fx |= FX_METRICS | FX_FONTS | FX_POS;
+                c->height = (uint16_t)(val < 15 ? 15 : (val > 100 ? 100 : val));
+                fx |= FX_METRICS | FX_POS;
                 break;
             case SET_POS_X:
                 c->pos_x = (int8_t)(val < -100 ? -100 : (val > 100 ? 100 : val));
@@ -2475,6 +2470,7 @@ static void ui_activate(Ui *u, size_t idx, bool as_admin) {
         ui_hide(u);
     } else if (kind == KIND_COMMAND || kind == KIND_RUN) {
         ui_spawn_run(u, target, tlen, as_admin);
+        if (kind == KIND_COMMAND) history_bump(&u->history, target, tlen);
         ui_hide(u);
     } else {
         ui_spawn_open(u, target, tlen, as_admin);
@@ -2779,8 +2775,8 @@ static bool ui_on_key(Ui *u, uint16_t vk) {
         case VK_UP:    if (!inline_edit) ui_move_sel(u, -1, false); return true;
         case VK_DOWN:  if (!inline_edit) ui_move_sel(u, 1, false); return true;
         case VK_TAB:   if (!inline_edit) ui_move_sel(u, shift ? -1 : 1, true); return true;
-        case VK_PRIOR: if (!inline_edit) ui_move_sel(u, -(MAX_VIS_ROWS - 1), false); return true;
-        case VK_NEXT:  if (!inline_edit) ui_move_sel(u, MAX_VIS_ROWS - 1, false); return true;
+        case VK_PRIOR: if (!inline_edit) ui_move_sel(u, -(int32_t)(u->m.max_rows > 1 ? u->m.max_rows - 1 : 1), false); return true;
+        case VK_NEXT:  if (!inline_edit) ui_move_sel(u, (int32_t)(u->m.max_rows > 1 ? u->m.max_rows - 1 : 1), false); return true;
         case VK_LEFT:
             if (u->page == PAGE_SETTINGS && !inline_edit && u->text_len == 0 && u->sel < u->n_cfg_rows) {
                 ui_cycle_setting(u, (SettingId)u->cfg_rows[u->sel].tag, -1);
@@ -2952,6 +2948,15 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_PICK_DONE:
             ui_finish_picker(u, wp != 0);
             return 0;
+        case WM_APP_SYNC_TASK: {
+            WBuf cmd = {0};
+            wb_push_wstr(&cmd, L"@\"");
+            wb_push_wstr(&cmd, u->exe);
+            wb_push_wstr(&cmd, wp ? L"\" --startup on" : L"\" --startup off");
+            ui_spawn_run(u, cmd.data, cmd.len, true);
+            wb_free(&cmd);
+            return 0;
+        }
         case WM_ACTIVATE:
             if ((wp & 0xFFFFu) == WA_INACTIVE && u->visible) {
                 if (u->picker_open || u->applying_theme || u->showing) return 0;
@@ -3063,16 +3068,17 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (u->page != PAGE_SEARCH && !u->capturing_hk) {
                 int16_t delta = (int16_t)((wp >> 16) & 0xFFFF);
                 int step = delta > 0 ? -3 : 3;
-                if (u->n_cfg_rows > MAX_VIS_ROWS) {
+                size_t cap = u->m.max_rows > 0 ? u->m.max_rows : 11;
+                if (u->n_cfg_rows > cap) {
                     int32_t nt = (int32_t)u->scroll_top + step;
-                    int32_t max_top = (int32_t)(u->n_cfg_rows - MAX_VIS_ROWS);
+                    int32_t max_top = (int32_t)(u->n_cfg_rows - cap);
                     if (nt < 0) nt = 0;
                     if (nt > max_top) nt = max_top;
                     if ((size_t)nt != u->scroll_top) {
                         u->scroll_top = (size_t)nt;
                         if (u->sel < u->n_cfg_rows) {
                             if (u->sel < u->scroll_top) u->sel = u->scroll_top;
-                            else if (u->sel >= u->scroll_top + MAX_VIS_ROWS) u->sel = u->scroll_top + MAX_VIS_ROWS - 1;
+                            else if (u->sel >= u->scroll_top + cap) u->sel = u->scroll_top + cap - 1;
                         }
                         ui_redraw(u);
                     }
@@ -3258,7 +3264,7 @@ void ui_run(bool show_now) {
         u->mon_work = (RECT){ 0, 0, 1920, 1032 };
     }
     u->dpi = get_window_dpi(hwnd);
-    u->m = metrics_new(u->mon_work, u->cfg.width, u->cfg.height);
+    u->m = metrics_new(u->mon_work, u->dpi, u->cfg.width, u->cfg.height);
     u->dark = true;
     u->backdrop = true;
     u->c = compute_colors(true, u->cfg.backdrop, true);

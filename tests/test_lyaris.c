@@ -216,7 +216,7 @@ static void test_search_commands_and_favorites(void) {
     CHECK(favorites_toggle(&favs, FAV_COMMAND, cfg_tgt, cfg_tgt_len) == true);
     CHECK(favorites_rank(&favs, FAV_COMMAND, cfg_tgt, cfg_tgt_len) == 0);
 
-    SearchCtx cx = { NULL, NULL, &hist, &favs, &cfg };
+    SearchCtx cx = { NULL, NULL, &hist, &favs, &cfg, 0 };
     ResultList rl = {0};
 
     search_run(L"", 0, &cx, &rl);
@@ -363,6 +363,11 @@ static void test_utf8_cjk_and_unicode_folding(void) {
     CHECK(score_s("\xE4\xB8\xAD\xE6\x96\x87", "\xE4\xB8\x80\xE4\xBA\x8C\xE4\xB8\x89", true) == 0);
     CHECK(score_s("\xE4\xB8\xAD\xE6\x96\x87", "\xE4\xB8\xAD\xE6\x97\xA5\xE6\x96\x87", true) > 0);
     CHECK(score_s("\xE4\xB8\xAD\xE6\x96\x87", "\xE4\xB8\xAD\xE6\x97\xA5\xE6\x96\x87", false) == 0);
+    int32_t cjk_mid = score_s("\xE4\xB8\xAD\xE7\xAC\x94",
+                              "\xE6\x88\x91\xE7\x9A\x84\xE4\xB8\xAD\xE6\x96\x87\xE7\xAC\x94\xE8\xAE\xB0.txt", true);
+    int32_t cjk_start = score_s("\xE4\xB8\xAD\xE7\xAC\x94",
+                                "\xE4\xB8\xAD\xE6\x96\x87\xE7\xAC\x94\xE8\xAE\xB0.txt", true);
+    CHECK(cjk_mid > 0 && cjk_start > cjk_mid);
 
     CHECK(score_fold("\xD0\x9F\xD0\xA0\xD0\x98\xD0\x92\xD0\x95\xD0\xA2",
                      "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82", false) == 10000);
@@ -435,7 +440,7 @@ static void test_search_dedup_apps_and_commands(void) {
     history_bump(&hist, (const uint16_t *)L"app:reg1", 8);
     history_bump(&hist, (const uint16_t *)L"app:rec1", 8);
 
-    SearchCtx cx = { &ac, NULL, &hist, &favs, &cfg };
+    SearchCtx cx = { &ac, NULL, &hist, &favs, &cfg, 0 };
     ResultList rl = {0};
 
     search_run(L"re", 2, &cx, &rl);
@@ -468,6 +473,46 @@ static void test_search_dedup_apps_and_commands(void) {
     config_free(&cfg);
 }
 
+static void test_command_history_and_drive_root_path(void) {
+    Config cfg;
+    config_init_default(&cfg);
+    History hist = {0};
+    Favorites favs = {0};
+
+    CHECK(config_add_command_line(&cfg, "Tool Alpha = @cmd.exe /c echo alpha"));
+    CHECK(config_add_command_line(&cfg, "Tool Beta = @cmd.exe /c echo beta"));
+    const uint16_t beta_tgt[] = L"@cmd.exe /c echo beta";
+    history_bump(&hist, beta_tgt, wcslen((const wchar_t *)beta_tgt));
+    history_bump(&hist, beta_tgt, wcslen((const wchar_t *)beta_tgt));
+
+    SearchCtx cx = { NULL, NULL, &hist, &favs, &cfg, 0 };
+    ResultList rl = {0};
+    search_run(L"tool", 4, &cx, &rl);
+    CHECK(rl.len >= 2);
+    CHECK(wcscmp((const wchar_t *)rl.items[0].title, L"Tool Beta") == 0);
+
+    FileIndex fi = {0};
+    wchar_t *roots[1] = { (wchar_t *)L"D:\\" };
+    size_t rlens[1] = { 3 };
+    fi.roots = roots;
+    fi.root_lens = rlens;
+    fi.n_roots = 1;
+    bb_push_str(&fi.names, "README.md");
+    FileEntry ent = { 0, 0x80000000u, 9, 0, fi_char_mask((const uint8_t *)"README.md", 9) };
+    fi.entries = &ent;
+    fi.n_entries = 1;
+    WBuf fp = {0};
+    fi_full_path(&fi, 0, &fp);
+    CHECK(wcscmp((const wchar_t *)fp.data, L"D:\\README.md") == 0);
+    wb_free(&fp);
+    bb_free(&fi.names);
+
+    result_list_free(&rl);
+    favorites_free(&favs);
+    history_free(&hist);
+    config_free(&cfg);
+}
+
 int main(void) {
     printf("Running Lyaris pure-C unit tests...\n");
     RUN(test_match_tiers_ordered);
@@ -482,6 +527,7 @@ int main(void) {
     RUN(test_detect_url_and_run_and_encode);
     RUN(test_search_commands_and_favorites);
     RUN(test_search_dedup_apps_and_commands);
+    RUN(test_command_history_and_drive_root_path);
     RUN(test_fmt_and_parse_numbers);
     RUN(test_in_ui_config_mutations_and_hotkeys);
     RUN(test_config_atomic_ini_roundtrip);
