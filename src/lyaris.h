@@ -78,6 +78,7 @@ typedef struct {
     int32_t stride;
 } rs_surface;
 
+void fz_fold_inplace(uint8_t *b, size_t len);
 int32_t fz_score(const uint8_t *q, int32_t qlen, const uint8_t *s, int32_t slen, int32_t allow_fuzzy);
 int32_t fz_score_query(const uint8_t *q, int32_t qlen, const uint8_t *s, int32_t slen, int32_t allow_fuzzy);
 
@@ -252,6 +253,7 @@ void format_hk_display(const char *raw, char *buf, size_t cap);
 
 void sync_startup_task(bool enabled, const wchar_t *exe, HWND notify_hwnd);
 bool shell_policy_matches(bool disable);
+bool shell_policy_any_set(void);
 int helper_shell_policy(int argc, wchar_t **argv);
 
 typedef struct {

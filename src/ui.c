@@ -853,11 +853,8 @@ static bool filter_matches_u8(const uint8_t *q8, size_t qlen, const char *a, con
 
 static void ui_build_filter_q8(const Ui *u, ByteBuf *out) {
     if (u->adding_item || u->editing_placeholder || u->edit_sub_idx >= 0 || u->text_len == 0) return;
-    for (size_t i = 0; i < u->text_len; i++) {
-        uint16_t c = u->text[i];
-        if (c >= 'A' && c <= 'Z') c = (uint16_t)(c + 32);
-        wtf8_push(out, &c, 1);
-    }
+    wtf8_push(out, u->text, u->text_len);
+    if (out->data) fz_fold_inplace(out->data, out->len);
 }
 
 static void fmt_count_chev(char buf[32], size_t n) {
@@ -1142,6 +1139,48 @@ static uint16_t ui_header_glyph(const Ui *u) {
     return GLYPH_FOLDER;
 }
 
+static const uint16_t *file_parent_label(const uint16_t *path, size_t plen, size_t *out_len) {
+    size_t slash = plen;
+    while (slash > 0 && path[slash - 1] != L'\\' && path[slash - 1] != L'/') slash--;
+    if (slash == 0) { *out_len = 0; return NULL; }
+    size_t dir_len = slash - 1;
+    if (dir_len == 2 && path[1] == L':') { *out_len = 3; return path; }
+    if (dir_len == 0) { *out_len = 0; return NULL; }
+
+    static wchar_t uprof[MAX_PATH];
+    static size_t uprof_len = 0;
+    static bool uprof_init = false;
+    if (!uprof_init) {
+        uprof_init = true;
+        DWORD n = GetEnvironmentVariableW(L"USERPROFILE", uprof, MAX_PATH);
+        while (n > 0 && (uprof[n - 1] == L'\\' || uprof[n - 1] == L'/')) n--;
+        uprof_len = (n > 0 && n < MAX_PATH) ? (size_t)n : 0;
+    }
+
+    const uint16_t *start = path;
+    size_t len = dir_len;
+    if (uprof_len > 0 && dir_len > uprof_len + 1 &&
+        (path[uprof_len] == L'\\' || path[uprof_len] == L'/') &&
+        _wcsnicmp((const wchar_t *)path, uprof, uprof_len) == 0) {
+        start = path + uprof_len + 1;
+        len = dir_len - uprof_len - 1;
+    }
+
+    int seps = 0;
+    for (size_t i = len; i > 0; i--) {
+        if (start[i - 1] == L'\\' || start[i - 1] == L'/') {
+            seps++;
+            if (seps == 2) {
+                start += i;
+                len -= i;
+                break;
+            }
+        }
+    }
+    *out_len = len;
+    return start;
+}
+
 static void ui_draw(const Ui *u, rs_surface *dst, int32_t off, int32_t bh) {
     const Metrics *m = &u->m;
     const Colors *c = &u->c;
@@ -1272,6 +1311,25 @@ static void ui_draw(const Ui *u, rs_surface *dst, int32_t off, int32_t bh) {
                 uint16_t star = GLYPH_STAR;
                 ui_draw_text(u, dst, off, f->glyph, &star, 1, rx - sw, ry + m_px(m, 1.0f), sw, m->row_h, sc, DT_CENTER, false, 0, 0);
                 rx -= sw + m_px(m, 8.0f);
+            }
+            if ((it->kind == KIND_FILE || it->kind == KIND_FOLDER) && it->target && it->target_len > 0) {
+                size_t slen = 0;
+                const uint16_t *sub = file_parent_label(it->target, it->target_len, &slen);
+                int32_t avail = rx - tx;
+                if (sub && slen > 0 && avail > m_px(m, 140.0f)) {
+                    int32_t max_sw = (avail * 44) / 100;
+                    SIZE sz = { 0, 0 };
+                    HGDIOBJ old = SelectObject(u->mask.dc, f->title);
+                    GetTextExtentPoint32W(u->mask.dc, (LPCWSTR)sub, (int)slen, &sz);
+                    SelectObject(u->mask.dc, old);
+                    int32_t sw = sz.cx + m_px(m, 4.0f);
+                    if (sw > max_sw) sw = max_sw;
+                    int32_t sx = rx - sw;
+                    uint32_t sc = selected ? ((c->on_accent & 0x00FFFFFFu) | 0xCC000000u) : c->placeholder;
+                    ui_draw_text(u, dst, off, f->title, sub, slen,
+                                 sx, ry, sw, m->row_h, sc, DT_RIGHT | DT_END_ELLIPSIS, false, 0, 0);
+                    rx = sx - m_px(m, 12.0f);
+                }
             }
             ui_draw_text(u, dst, off, f->title, it->title, it->title_len, tx, ry, rx - tx, m->row_h, tc, DT_END_ELLIPSIS, false, 0, 0);
         }
@@ -1526,6 +1584,7 @@ static void ui_maybe_refresh_apps(Ui *u, bool force) {
         u->helper_running = true;
         u->apps_refreshed = now;
         InterlockedExchange(&u->indexer->apps_dirty, 0);
+        SetEvent(u->indexer->rescan_evt);
     } else {
         CloseHandle(child);
         free(ctx);
@@ -2108,7 +2167,7 @@ static bool ui_handle_capture_keydown(Ui *u, uint16_t vk) {
 static void ui_handle_capture_keyup(Ui *u, uint16_t vk) {
     if (!u->capturing_hk) return;
     if (u->cap_setting == SET_HK_OPEN && u->cap_win_vk != 0 && (vk == VK_LWIN || vk == VK_RWIN)) {
-        ui_commit_hotkey_capture(u, "win");
+        ui_commit_hotkey_capture(u, u->cap_win_vk == VK_RWIN ? "rwin" : "lwin");
         return;
     }
     if (u->cap_setting == SET_HK_QUICK && u->cap_mods != 0 &&
@@ -2138,7 +2197,7 @@ static void ui_reset_selected_default(Ui *u) {
 
     switch (sid) {
         case SET_START_LOGIN:
-            if (!c->start_at_login) { c->start_at_login = true; sync_startup_task(true, u->exe, u->hwnd); }
+            if (c->start_at_login) { c->start_at_login = false; sync_startup_task(false, u->exe, u->hwnd); }
             break;
         case SET_DISABLE_WIN_START:
             if (c->disable_windows_start) { c->disable_windows_start = false; ui_apply_windows_start(u, false); }

@@ -6,19 +6,27 @@ A minimal native application and file launcher for Windows 11 written in pure CR
 
 <img src="assets/preview.png" width="820" alt="Lyaris">
 
-Single `~129 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependencies
+Single `~137 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependencies
 
 </div>
 
 ## Size & RAM
 
-- **Binary:** `129.0 KB` single portable executable (5 core Win32 DLLs, zero CRT)
+- **Binary:** `137.0 KB` single portable executable (5 core Win32 DLLs, zero CRT)
 - **Config:** `%LOCALAPPDATA%\Lyaris\config.ini` (editable in-app via **Configure**)
 
 | Setup | Idle RAM | Background Processes |
 |---|---|---|
 | **Lyaris** (Disabled Windows Start) | **~0.1–0.4 MB** (~1.3–2 MB commit) | `lyaris.exe` |
 | **Windows Start only** | **~80–150+ MB** (~150–300+ MB commit) | `StartMenuExperienceHost.exe`, `SearchHost.exe`, `WSearch` |
+
+## Usage
+
+- Run `lyaris.exe` and press `Alt+Space` (default) to toggle the launcher.
+- Type to search installed apps, indexed files/folders, and built-in commands.
+- Prefix with `>` to run a shell command (e.g. `> whoami`), or type a URL/path (`github.com`, `localhost:3000`, `C:\Windows`, `%appdata%`).
+- Type `Configure` to edit settings, hotkeys, extra folders, custom commands, and hidden items in-app.
+- Run `lyaris.exe --quit` to exit, or `lyaris.exe --uninstall` to uninstall.
 
 ## Configure
 
@@ -32,7 +40,7 @@ Open **Configure** directly inside Lyaris.
 
 | Option | Default | Values |
 |---|---|---|
-| `Start at Login` | `On` | `On`, `Off` |
+| `Start at Login` | `Off` | `On`, `Off` |
 | `Disable Windows Start` | `Off` | `On`, `Off` |
 | `Trim Memory` | `On` | `On`, `Off` |
 | `Show Taskbar` | `On` | `On`, `Off` |

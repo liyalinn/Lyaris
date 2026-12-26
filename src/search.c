@@ -435,6 +435,10 @@ static bool w_eq(const uint16_t *a, size_t al, const uint16_t *b, size_t bl) {
     return al == bl && (al == 0 || memcmp(a, b, al * 2) == 0);
 }
 
+static bool w_ieq(const uint16_t *a, size_t al, const uint16_t *b, size_t bl) {
+    return al == bl && (al == 0 || _wcsnicmp((const wchar_t *)a, (const wchar_t *)b, al) == 0);
+}
+
 static ResultItem make_item_w(ItemKind kind, const uint16_t *title, size_t tlen,
                               const uint16_t *target, size_t tgtlen,
                               uint32_t icon_idx, uint16_t glyph, int fav_rank, int32_t score) {
@@ -555,24 +559,18 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
     bool has_url = !has_run && detect_url((const char *)qs.data, &det_url);
 
     ByteBuf ql = {0};
-    bool prev_ws = false;
-    for (size_t i = 0; i < q16_len; i++) {
+    for (size_t i = 0; i < q16_len; ) {
         uint16_t c = q16[i];
         if (c == L' ' || c == L'\t' || c == L'\r' || c == L'\n') {
-            if (!prev_ws) { bb_push_byte(&ql, ' '); prev_ws = true; }
+            bb_push_byte(&ql, ' ');
+            while (i < q16_len && (q16[i] == L' ' || q16[i] == L'\t' || q16[i] == L'\r' || q16[i] == L'\n')) i++;
         } else {
-            prev_ws = false;
-            if (c >= 0xD800u && c < 0xDC00u && i + 1 < q16_len &&
-                q16[i + 1] >= 0xDC00u && q16[i + 1] < 0xE000u) {
-                wtf8_push(&ql, &q16[i], 2);
-                i++;
-            } else {
-                if (c >= 'A' && c <= 'Z') c = (uint16_t)(c + 32);
-                else if ((c >= 0x00C0u && c <= 0x00D6u) || (c >= 0x00D8u && c <= 0x00DEu)) c = (uint16_t)(c + 32);
-                wtf8_push(&ql, &c, 1);
-            }
+            size_t st = i;
+            while (i < q16_len && q16[i] != L' ' && q16[i] != L'\t' && q16[i] != L'\r' && q16[i] != L'\n') i++;
+            wtf8_push(&ql, q16 + st, i - st);
         }
     }
+    if (ql.data) fz_fold_inplace(ql.data, ql.len);
     const uint8_t *q8 = ql.data;
     size_t q8_len = ql.len;
     uint64_t now = now_secs();
@@ -597,10 +595,23 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
             qsort(apps.items, apps.len, sizeof(ResultItem), cmp_item_score_desc);
             size_t w = 1;
             for (size_t i = 1; i < apps.len; i++) {
-                if (w_eq(apps.items[i].title, apps.items[i].title_len,
-                         apps.items[w - 1].title, apps.items[w - 1].title_len)) {
-                    free(apps.items[i].title);
-                    free(apps.items[i].target);
+                size_t dup_j = w;
+                for (size_t j = 0; j < w; j++) {
+                    if (w_ieq(apps.items[i].title, apps.items[i].title_len,
+                              apps.items[j].title, apps.items[j].title_len)) {
+                        dup_j = j;
+                        break;
+                    }
+                }
+                if (dup_j < w) {
+                    if (apps.items[i].favorited && !apps.items[dup_j].favorited) {
+                        free(apps.items[dup_j].title);
+                        free(apps.items[dup_j].target);
+                        apps.items[dup_j] = apps.items[i];
+                    } else {
+                        free(apps.items[i].title);
+                        free(apps.items[i].target);
+                    }
                 } else {
                     apps.items[w++] = apps.items[i];
                 }
@@ -611,6 +622,7 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
 
     ResultList cmds = {0};
     if (q8_len >= 2) {
+        bool apps_boosted = false;
         for (size_t i = 0; i < cx->cfg->n_commands; i++) {
             const CustomCmd *c = &cx->cfg->commands[i];
             if (config_is_hidden_str(cx->cfg, c->target)) continue;
@@ -624,12 +636,28 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
                 utf8_to_wbuf(c->title, strlen(c->title), &tw);
                 utf8_to_wbuf(c->target, strlen(c->target), &gw);
                 int fr = favorites_rank(cx->favorites, FAV_COMMAND, gw.data, gw.len);
-                rl_push(&cmds, make_item_w(KIND_COMMAND, tw.data, tw.len, gw.data, gw.len,
-                                           NO_ICON, cmd_glyph(c->title, c->target), fr, best + 200));
+                bool dup_app = false;
+                if (fr < 0) {
+                    for (size_t a = 0; a < apps.len; a++) {
+                        if (w_ieq(apps.items[a].title, apps.items[a].title_len, tw.data, tw.len)) {
+                            if (best > apps.items[a].score) {
+                                apps.items[a].score = best;
+                                apps_boosted = true;
+                            }
+                            dup_app = true;
+                            break;
+                        }
+                    }
+                }
+                if (!dup_app) {
+                    rl_push(&cmds, make_item_w(KIND_COMMAND, tw.data, tw.len, gw.data, gw.len,
+                                               NO_ICON, cmd_glyph(c->title, c->target), fr, best + 200));
+                }
                 wb_free(&tw);
                 wb_free(&gw);
             }
         }
+        if (apps_boosted && apps.len > 1) qsort(apps.items, apps.len, sizeof(ResultItem), cmp_item_score_desc);
         if (cmds.len > 1) qsort(cmds.items, cmds.len, sizeof(ResultItem), cmp_item_score_desc);
     }
 

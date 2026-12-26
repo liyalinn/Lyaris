@@ -43,6 +43,16 @@ bool shell_policy_matches(bool disable) {
     }
 }
 
+bool shell_policy_any_set(void) {
+    for (size_t i = 0; i < sizeof(kShellPolicies) / sizeof(kShellPolicies[0]); i++) {
+        uint32_t v = 0;
+        if (reg_dword(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name, &v)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int helper_shell_policy(int argc, wchar_t **argv) {
     bool disable = !(argc > 1 && _wcsicmp(argv[1], L"off") == 0);
     if (disable) {
@@ -494,7 +504,7 @@ void config_init_default(Config *c) {
     c->hk_default_raw = xstrdup("ctrl+d");
     c->hk_default = (Keybind){ MOD_BIT_CTRL, 'D' };
 
-    c->start_at_login = true;
+    c->start_at_login = false;
     c->disable_windows_start = false;
     c->show_taskbar = true;
     c->trim_memory = true;
@@ -619,8 +629,9 @@ static void replace_str(char **slot, const char *s, size_t len) {
 void config_parse(Config *c, const char *text, size_t len) {
     config_free(c);
     config_init_default(c);
-    enum { SEC_SETTINGS = 0, SEC_COMMANDS = 1, SEC_HIDDEN = 2 } sec = SEC_SETTINGS;
+    enum { SEC_SETTINGS = 0, SEC_COMMANDS = 1, SEC_HIDDEN = 2, SEC_ROOTS = 3 } sec = SEC_SETTINGS;
     bool saw_commands = false;
+    bool saw_roots = false;
 
     const char *p = text, *end = text + len;
     while (p < end) {
@@ -630,9 +641,13 @@ void config_parse(Config *c, const char *text, size_t len) {
         const char *line = trim_ascii_slice(p, llen, &tlen);
         p = nl ? nl + 1 : end;
 
-        if (tlen == 0 || line[0] == ';' || line[0] == '#') continue;
+        if (tlen == 0) continue;
 
-        if (line[0] == '[' && line[tlen - 1] == ']') {
+        const char *eq = (const char *)memchr(line, '=', tlen);
+        if ((line[0] == ';' || line[0] == '#') &&
+            (sec == SEC_SETTINGS || sec == SEC_ROOTS || !eq)) continue;
+
+        if (line[0] == '[' && line[tlen - 1] == ']' && !eq) {
             size_t nlen = 0;
             const char *name = trim_ascii_slice(line + 1, tlen - 2, &nlen);
             if (ascii_ieq_n(name, nlen, "commands")) {
@@ -640,13 +655,23 @@ void config_parse(Config *c, const char *text, size_t len) {
                 sec = SEC_COMMANDS;
             } else if (ascii_ieq_n(name, nlen, "hidden")) {
                 sec = SEC_HIDDEN;
+            } else if (ascii_ieq_n(name, nlen, "extra_roots")) {
+                if (!saw_roots) { config_clear_extra_roots(c); saw_roots = true; }
+                sec = SEC_ROOTS;
             } else {
                 sec = SEC_SETTINGS;
             }
             continue;
         }
 
-        const char *eq = (const char *)memchr(line, '=', tlen);
+        if (sec == SEC_ROOTS) {
+            WBuf wb = {0};
+            wtf8_decode((const uint8_t *)line, tlen, &wb);
+            if (wb.len > 0) config_add_extra_root(c, wb.data, wb.len);
+            wb_free(&wb);
+            continue;
+        }
+
         if (sec == SEC_HIDDEN) {
             const char *title, *target;
             size_t title_len, target_len;
@@ -926,14 +951,13 @@ bool config_save(const Config *c) {
 
     bb_push_str(&body, "[indexing]\n");
     push_kv(&body, "index_user_folders", c->index_user_folders ? "true" : "false");
-    ByteBuf roots = {0};
-    for (size_t i = 0; i < c->n_extra_roots; i++) {
-        if (i > 0) bb_push_str(&roots, ", ");
-        wtf8_push(&roots, (const uint16_t *)c->extra_roots[i], wcslen(c->extra_roots[i]));
-    }
-    push_kv(&body, "extra_roots", roots.data ? (const char *)roots.data : "");
-    bb_free(&roots);
     fmt_u64(num, c->max_files); push_kv(&body, "max_files", num);
+
+    bb_push_str(&body, "[extra_roots]\n");
+    for (size_t i = 0; i < c->n_extra_roots; i++) {
+        wtf8_push(&body, (const uint16_t *)c->extra_roots[i], wcslen(c->extra_roots[i]));
+        bb_push_byte(&body, '\n');
+    }
 
     bb_push_str(&body, "[commands]\n");
     for (size_t i = 0; i < c->n_commands; i++) {
@@ -1338,13 +1362,33 @@ static void xml_escape_w(WBuf *out, const wchar_t *s) {
     }
 }
 
-static bool ascii_contains_ci(const char *hay, size_t hlen, const char *needle) {
-    size_t nlen = strlen(needle);
+static bool wcs_contains_ci(const uint16_t *hay, size_t hlen, const uint16_t *ndl, size_t nlen) {
     if (nlen == 0 || nlen > hlen) return false;
     for (size_t i = 0; i + nlen <= hlen; i++) {
-        if (ascii_ieq_n(hay + i, nlen, needle)) return true;
+        if (_wcsnicmp((const wchar_t *)(hay + i), (const wchar_t *)ndl, nlen) == 0) return true;
     }
     return false;
+}
+
+static void decode_mb_to_wbuf(UINT cp, const uint8_t *data, size_t len, WBuf *out) {
+    out->len = 0;
+    if (len == 0) return;
+    int need = MultiByteToWideChar(cp, 0, (const char *)data, (int)len, NULL, 0);
+    if (need <= 0) return;
+    if (!wb_reserve(out, (size_t)need + 1)) return;
+    int got = MultiByteToWideChar(cp, 0, (const char *)data, (int)len, (LPWSTR)out->data, need);
+    if (got > 0) {
+        out->len = (size_t)got;
+        out->data[out->len] = 0;
+    }
+}
+
+static bool task_xml_matches(const WBuf *qxml, const WBuf *want1, const WBuf *want2, bool elevated) {
+    static const uint16_t kLvl[] = L"<runlevel>highestavailable</runlevel>";
+    bool cmd_ok = wcs_contains_ci(qxml->data, qxml->len, want1->data, want1->len) ||
+                  wcs_contains_ci(qxml->data, qxml->len, want2->data, want2->len);
+    bool lvl_ok = !elevated || wcs_contains_ci(qxml->data, qxml->len, kLvl, (sizeof(kLvl) / sizeof(kLvl[0])) - 1);
+    return cmd_ok && lvl_ok;
 }
 
 static DWORD WINAPI sync_task_thread(LPVOID param) {
@@ -1366,26 +1410,42 @@ static DWORD WINAPI sync_task_thread(LPVOID param) {
     bool elevated = is_elevated();
     WBuf exe_esc = {0};
     xml_escape_w(&exe_esc, a->exe);
-    ByteBuf exe_utf8 = {0};
-    wtf8_push(&exe_utf8, exe_esc.data, exe_esc.len);
 
     if (exists && qout.len > 0) {
-        const char *es = exe_utf8.data ? (const char *)exe_utf8.data : "";
-        ByteBuf want1 = {0}, want2 = {0};
-        bb_push_str(&want1, "<command>\""); bb_push_str(&want1, es); bb_push_str(&want1, "\"</command>");
-        bb_push_str(&want2, "<command>"); bb_push_str(&want2, es); bb_push_str(&want2, "</command>");
-        bool cmd_ok = ascii_contains_ci((const char *)qout.data, qout.len, (const char *)want1.data) ||
-                      ascii_contains_ci((const char *)qout.data, qout.len, (const char *)want2.data);
-        bool lvl_ok = !elevated || ascii_contains_ci((const char *)qout.data, qout.len, "<runlevel>highestavailable</runlevel>");
-        bb_free(&want1);
-        bb_free(&want2);
-        if (cmd_ok && lvl_ok) {
-            bb_free(&exe_utf8);
+        WBuf want1 = {0}, want2 = {0}, qxml = {0};
+        wb_push_wstr(&want1, L"<command>\"");
+        wb_push_slice(&want1, exe_esc.data, exe_esc.len);
+        wb_push_wstr(&want1, L"\"</command>");
+        wb_push_wstr(&want2, L"<command>");
+        wb_push_slice(&want2, exe_esc.data, exe_esc.len);
+        wb_push_wstr(&want2, L"</command>");
+
+        bool matched = false;
+        if (qout.len >= 2 && qout.data[0] == 0xFF && qout.data[1] == 0xFE) {
+            wb_push_slice(&qxml, (const uint16_t *)(qout.data + 2), (qout.len - 2) / 2);
+            matched = task_xml_matches(&qxml, &want1, &want2, elevated);
+        } else if (qout.len >= 4 && qout.data[1] == 0 && qout.data[3] == 0) {
+            wb_push_slice(&qxml, (const uint16_t *)qout.data, qout.len / 2);
+            matched = task_xml_matches(&qxml, &want1, &want2, elevated);
+        } else if (qout.len >= 3 && qout.data[0] == 0xEF && qout.data[1] == 0xBB && qout.data[2] == 0xBF) {
+            utf8_to_wbuf((const char *)qout.data + 3, qout.len - 3, &qxml);
+            matched = task_xml_matches(&qxml, &want1, &want2, elevated);
+        } else {
+            decode_mb_to_wbuf(CP_OEMCP, qout.data, qout.len, &qxml);
+            matched = task_xml_matches(&qxml, &want1, &want2, elevated);
+            if (!matched && GetACP() != GetOEMCP()) {
+                decode_mb_to_wbuf(CP_ACP, qout.data, qout.len, &qxml);
+                matched = task_xml_matches(&qxml, &want1, &want2, elevated);
+            }
+        }
+        wb_free(&qxml);
+        wb_free(&want1);
+        wb_free(&want2);
+        if (matched) {
             wb_free(&exe_esc);
             goto done;
         }
     }
-    bb_free(&exe_utf8);
 
     wchar_t dom[128] = {0}, usr[128] = {0};
     DWORD dn = GetEnvironmentVariableW(L"USERDOMAIN", dom, 128);

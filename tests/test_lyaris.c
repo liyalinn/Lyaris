@@ -107,7 +107,7 @@ static void test_parse_hotkey_variants(void) {
 static void test_config_parse_and_hidden(void) {
     const char *ini =
         "[general]\n"
-        "start_at_login = false ; inline comment\n"
+        "start_at_login = true ; inline comment\n"
         "disable_windows_start = true\n"
         "trim_memory = false\n"
         "[hotkeys]\n"
@@ -137,7 +137,7 @@ static void test_config_parse_and_hidden(void) {
     config_init_default(&c);
     config_parse(&c, ini, strlen(ini));
 
-    CHECK(c.start_at_login == false);
+    CHECK(c.start_at_login == true);
     CHECK(c.disable_windows_start == true);
     CHECK(c.trim_memory == false);
     CHECK(c.hotkey_mods == HK_MOD_ALT && c.hotkey_vk == VK_SPACE);
@@ -343,17 +343,140 @@ static void test_config_atomic_ini_roundtrip(void) {
     wb_free(&p);
 }
 
+static int32_t score_fold(const char *q, const char *name, bool fuzzy) {
+    size_t ql = strlen(q);
+    uint8_t *buf = (uint8_t *)malloc(ql + 1);
+    memcpy(buf, q, ql + 1);
+    fz_fold_inplace(buf, ql);
+    int32_t sc = fz_score_query(buf, (int32_t)ql, (const uint8_t *)name, (int32_t)strlen(name), fuzzy ? 1 : 0);
+    free(buf);
+    return sc;
+}
+
+static void test_utf8_cjk_and_unicode_folding(void) {
+    CHECK(score_s("\xE4\xB8\xAD", "\xE4\xB8\x80\xE4\xBA\x8C\xE4\xB8\x89", true) == 0);
+    CHECK(score_s("\xE4\xB8\xAD\xE6\x96\x87", "\xE4\xB8\x80\xE4\xBA\x8C\xE4\xB8\x89", true) == 0);
+    CHECK(score_s("\xE4\xB8\xAD\xE6\x96\x87", "\xE4\xB8\xAD\xE6\x97\xA5\xE6\x96\x87", true) > 0);
+    CHECK(score_s("\xE4\xB8\xAD\xE6\x96\x87", "\xE4\xB8\xAD\xE6\x97\xA5\xE6\x96\x87", false) == 0);
+
+    CHECK(score_fold("\xD0\x9F\xD0\xA0\xD0\x98\xD0\x92\xD0\x95\xD0\xA2",
+                     "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82", false) == 10000);
+    CHECK(score_fold("\xD0\x81\xD0\x96", "\xD1\x91\xD0\xB6", false) == 10000);
+    CHECK(score_fold("\xCE\x91\xCE\xA0\xCE\xA9", "\xCE\xB1\xCF\x80\xCF\x89", false) == 10000);
+    CHECK(score_fold("\xC5\x81\xC3\x93\x44\xC5\xB9", "\xC5\x82\xC3\xB3\x64\xC5\xBA", false) == 10000);
+    CHECK(score_fold("\xC4\x8C\x45\x53\x4B\xC3\x9D", "\xC4\x8D\x65\x73\x6B\xC3\xBD", false) == 10000);
+}
+
+static void test_config_roundtrip_edge_cases(void) {
+    const char *ini =
+        "[extra_roots]\n"
+        "; comment line\n"
+        "C:\\Users\\Me\\A, B; C\\Projects\n"
+        "D:\\Work, 2026\n"
+        "[commands]\n"
+        "# comment without equals\n"
+        "#quick = @cmd.exe /c echo hi\n"
+        ";notes | nt = notepad.exe\n"
+        "[hidden]\n"
+        "; ignored comment\n"
+        "#notes.txt = C:\\Docs\\#notes.txt\n"
+        ";tmp = C:\\Docs\\;tmp\n";
+
+    Config c = {0};
+    config_parse(&c, ini, strlen(ini));
+    CHECK(c.n_extra_roots == 2);
+    CHECK(wcscmp(c.extra_roots[0], L"C:\\Users\\Me\\A, B; C\\Projects") == 0);
+    CHECK(wcscmp(c.extra_roots[1], L"D:\\Work, 2026") == 0);
+    CHECK(c.n_commands == 2);
+    CHECK(strcmp(c.commands[0].title, "#quick") == 0);
+    CHECK(strcmp(c.commands[1].title, ";notes") == 0);
+    CHECK(c.n_hidden == 2);
+    CHECK(strcmp(c.hidden[0].title, "#notes.txt") == 0);
+    CHECK(config_is_hidden_str(&c, "C:\\Docs\\#notes.txt"));
+    CHECK(config_is_hidden_str(&c, "C:\\Docs\\;tmp"));
+    config_free(&c);
+}
+
+static void test_search_dedup_apps_and_commands(void) {
+    Config cfg;
+    config_init_default(&cfg);
+    History hist = {0};
+    Favorites favs = {0};
+
+    WBuf strs = {0};
+    AppsCache ac = {0};
+    AppItem items[3];
+    const wchar_t *names[3] = { L"Registry Editor", L"Recovery Drive", L"registry editor" };
+    const wchar_t *launches[3] = { L"app:reg1", L"app:rec1", L"app:reg2" };
+    for (int i = 0; i < 3; i++) {
+        uint32_t no = (uint32_t)strs.len, nl = (uint32_t)wcslen(names[i]);
+        wb_push_slice(&strs, (const uint16_t *)names[i], nl);
+        uint32_t lo = (uint32_t)strs.len, ll = (uint32_t)wcslen(launches[i]);
+        wb_push_slice(&strs, (const uint16_t *)launches[i], ll);
+        uint32_t o8 = (uint32_t)ac.names8.len;
+        wtf8_push(&ac.names8, (const uint16_t *)names[i], nl);
+        items[i] = (AppItem){ o8, (uint32_t)(ac.names8.len - o8), no, nl, lo, ll, NO_ICON };
+    }
+    ac.base = (const uint8_t *)strs.data;
+    ac.len = strs.len * 2;
+    ac.strings_off = 0;
+    ac.icons_off = ac.len;
+    ac.apps = items;
+    ac.n_apps = 3;
+    ac.folder_icon = NO_ICON;
+    ac.file_icon = NO_ICON;
+
+    history_bump(&hist, (const uint16_t *)L"app:reg1", 8);
+    history_bump(&hist, (const uint16_t *)L"app:reg1", 8);
+    history_bump(&hist, (const uint16_t *)L"app:rec1", 8);
+
+    SearchCtx cx = { &ac, NULL, &hist, &favs, &cfg };
+    ResultList rl = {0};
+
+    search_run(L"re", 2, &cx, &rl);
+    int reg_count = 0;
+    bool reg_is_app = false;
+    for (size_t i = 0; i < rl.len; i++) {
+        if (_wcsicmp((const wchar_t *)rl.items[i].title, L"Registry Editor") == 0) {
+            reg_count++;
+            if (rl.items[i].kind == KIND_APP) reg_is_app = true;
+        }
+    }
+    CHECK(reg_count == 1);
+    CHECK(reg_is_app);
+
+    search_run(L"regedit", 7, &cx, &rl);
+    CHECK(rl.len >= 1);
+    CHECK(rl.items[0].kind == KIND_APP);
+    CHECK(_wcsicmp((const wchar_t *)rl.items[0].title, L"Registry Editor") == 0);
+    int reg_alias_count = 0;
+    for (size_t i = 0; i < rl.len; i++) {
+        if (_wcsicmp((const wchar_t *)rl.items[i].title, L"Registry Editor") == 0) reg_alias_count++;
+    }
+    CHECK(reg_alias_count == 1);
+
+    result_list_free(&rl);
+    bb_free(&ac.names8);
+    wb_free(&strs);
+    favorites_free(&favs);
+    history_free(&hist);
+    config_free(&cfg);
+}
+
 int main(void) {
     printf("Running Lyaris pure-C unit tests...\n");
     RUN(test_match_tiers_ordered);
     RUN(test_fuzzy_needs_word_start);
     RUN(test_multi_word_and_latin1);
+    RUN(test_utf8_cjk_and_unicode_folding);
     RUN(test_wtf8_ill_formed_roundtrip);
     RUN(test_cmdline_quote_and_parse_roundtrip);
     RUN(test_parse_hotkey_variants);
     RUN(test_config_parse_and_hidden);
+    RUN(test_config_roundtrip_edge_cases);
     RUN(test_detect_url_and_run_and_encode);
     RUN(test_search_commands_and_favorites);
+    RUN(test_search_dedup_apps_and_commands);
     RUN(test_fmt_and_parse_numbers);
     RUN(test_in_ui_config_mutations_and_hotkeys);
     RUN(test_config_atomic_ini_roundtrip);

@@ -38,20 +38,105 @@ static inline int is_sep(uint8_t c) {
     return (int)((SEP_MASK[c >> 6] >> (c & 63)) & 1ULL);
 }
 
-static int fold(const uint8_t *s, int slen, uint8_t *b) {
-    int n = slen > MAXN ? MAXN : slen;
+static __attribute__((noinline, cold)) void fold_utf8(uint8_t *b, size_t len) {
+    for (size_t i = 1; i < len; i++) {
+        uint8_t p = b[i - 1], c = b[i];
+        if (p == 0xC3) {
+            if (c >= 0x80 && c <= 0x9E && c != 0x97) b[i] = (uint8_t)(c + 0x20);
+        } else if (p == 0xC4) {
+            if ((c >= 0x80 && c <= 0xB7 && (c & 1) == 0 && c != 0xB0) || (c >= 0xB9 && c <= 0xBE && (c & 1) == 1))
+                b[i] = (uint8_t)(c + 1);
+        } else if (p == 0xC5) {
+            if ((c >= 0x81 && c <= 0x88 && (c & 1) == 1) || (c >= 0x8A && c <= 0xB7 && (c & 1) == 0) ||
+                (c >= 0xB9 && c <= 0xBE && (c & 1) == 1))
+                b[i] = (uint8_t)(c + 1);
+            else if (c == 0xB8) { b[i - 1] = 0xC3; b[i] = 0xBF; }
+        } else if (p == 0xCE) {
+            if (c >= 0x91 && c <= 0x9F) b[i] = (uint8_t)(c + 0x20);
+            else if (c >= 0xA0 && c <= 0xAB && c != 0xA2) { b[i - 1] = 0xCF; b[i] = (uint8_t)(c - 0x20); }
+        } else if (p == 0xD0) {
+            if (c >= 0x90 && c <= 0x9F) b[i] = (uint8_t)(c + 0x20);
+            else if (c >= 0xA0 && c <= 0xAF) { b[i - 1] = 0xD1; b[i] = (uint8_t)(c - 0x20); }
+            else if (c >= 0x80 && c <= 0x8F) { b[i - 1] = 0xD1; b[i] = (uint8_t)(c + 0x10); }
+        }
+    }
+}
+
+void fz_fold_inplace(uint8_t *b, size_t len) {
     unsigned hi = 0;
-    for (int i = 0; i < n; i++) {
-        uint8_t c = s[i];
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = b[i];
         b[i] = (uint8_t)(c + (((unsigned)(c - 'A') < 26u) << 5));
         hi |= c;
     }
-    if (hi & 0x80) {
-        for (int i = 1; i < n; i++)
-            if (s[i - 1] == 0xC3 && s[i] >= 0x80 && s[i] <= 0x9E && s[i] != 0x97)
-                b[i] = (uint8_t)(s[i] + 0x20);
-    }
+    if (hi & 0x80) fold_utf8(b, len);
+}
+
+static int fold(const uint8_t *s, int slen, uint8_t *b) {
+    int n = slen > MAXN ? MAXN : slen;
+    memcpy(b, s, (size_t)n);
+    fz_fold_inplace(b, (size_t)n);
     return n;
+}
+
+static int utf8_to_cps(const uint8_t *b, int n, uint32_t *out, uint8_t *ws_in, uint8_t *ws_out, int cap) {
+    int cnt = 0, i = 0;
+    while (i < n && cnt < cap) {
+        uint8_t c = b[i];
+        uint32_t cp;
+        int step;
+        if (c < 0x80) { cp = c; step = 1; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < n) {
+            cp = ((uint32_t)(c & 0x1F) << 6) | (b[i + 1] & 0x3F);
+            step = 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < n) {
+            cp = ((uint32_t)(c & 0x0F) << 12) | ((uint32_t)(b[i + 1] & 0x3F) << 6) | (b[i + 2] & 0x3F);
+            step = 3;
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < n) {
+            cp = ((uint32_t)(c & 0x07) << 18) | ((uint32_t)(b[i + 1] & 0x3F) << 12) |
+                 ((uint32_t)(b[i + 2] & 0x3F) << 6) | (b[i + 3] & 0x3F);
+            step = 4;
+        } else {
+            cp = c; step = 1;
+        }
+        out[cnt] = cp;
+        if (ws_out) ws_out[cnt] = ws_in ? ws_in[i] : 1;
+        cnt++;
+        i += step;
+    }
+    return cnt;
+}
+
+static int fuzzy_dp_u32(const uint32_t *q, int qlen, const uint32_t *b, const uint8_t *ws, int n) {
+    static const int BASE = 16, WORD = 30, FIRST = 20, CONSEC = 20, GAP = 2;
+    int rowa[MAXN], rowb[MAXN];
+    int *prev = rowa, *cur = rowb;
+
+    for (int j = 0; j < n; j++) {
+        if (b[j] != q[0] || !ws[j]) { prev[j] = NEG; continue; }
+        int lead = j < 10 ? j : 10;
+        prev[j] = BASE + (ws[j] ? WORD : 0) + (j == 0 ? FIRST : 0) - lead;
+    }
+    for (int i = 1; i < qlen; i++) {
+        int g = NEG;
+        for (int j = 0; j < n; j++) {
+            if (j >= 2) {
+                int cand = prev[j - 2] > NEG ? prev[j - 2] - GAP : NEG;
+                g = (g > NEG ? g - GAP : NEG);
+                if (cand > g) g = cand;
+            }
+            if (b[j] != q[i]) { cur[j] = NEG; continue; }
+            int bonus = BASE + (ws[j] ? WORD : 0);
+            int best = NEG;
+            if (j > 0 && prev[j - 1] > NEG) best = prev[j - 1] + bonus + CONSEC;
+            if (g > NEG && g + bonus > best) best = g + bonus;
+            cur[j] = best;
+        }
+        int *t = prev; prev = cur; cur = t;
+    }
+    int best = NEG;
+    for (int j = 0; j < n; j++) if (prev[j] > best) best = prev[j];
+    return best;
 }
 
 static inline int word_start(const uint8_t *s, int i) {
@@ -63,6 +148,24 @@ static inline int word_start(const uint8_t *s, int i) {
     if (c >= 'A' && c <= 'Z' && pl) return 1;
     if (c >= '0' && c <= '9' && (pl || pu)) return 1;
     return 0;
+}
+
+static __attribute__((noinline, cold)) int32_t fz_fuzzy_utf8(const uint8_t *q, int qlen, const uint8_t *b, const uint8_t *s, int n, int lenpen) {
+    uint32_t qc[64], bc[MAXN];
+    uint8_t ws_b[MAXN], ws_c[MAXN];
+    int qcn = utf8_to_cps(q, qlen, qc, NULL, NULL, 64);
+    if (qcn < 2) return 0;
+    for (int i = 0; i < n; i++) ws_b[i] = (uint8_t)word_start(s, i);
+    int bcn = utf8_to_cps(b, n, bc, ws_b, ws_c, MAXN);
+    int qi = 0;
+    for (int i = 0; i < bcn && qi < qcn; i++) if (bc[i] == qc[qi]) qi++;
+    if (qi < qcn) return 0;
+    int raw = fuzzy_dp_u32(qc, qcn, bc, ws_c, bcn);
+    if (raw < qcn * 22) return 0;
+    int maxraw = qcn * 66 + 20;
+    int sc = 1000 + (raw * 3000) / maxraw - lenpen * 3;
+    if (sc > 4999) sc = 4999;
+    return sc < 1 ? 1 : sc;
 }
 
 static int fuzzy_dp(const uint8_t *q, int qlen, const uint8_t *b, const uint8_t *ws, int n) {
@@ -147,6 +250,11 @@ LY_HOT int32_t fz_score(const uint8_t *q, int32_t qlen, const uint8_t *s, int32_
     }
 
     if (!allow_fuzzy || qlen < 2) return 0;
+
+    unsigned qhi = 0;
+    for (int i = 0; i < qlen; i++) qhi |= q[i];
+
+    if (qhi & 0x80) return fz_fuzzy_utf8(q, qlen, b, s, n, lenpen);
 
     {
         int qi = 0;

@@ -499,7 +499,22 @@ static FileIndex *fi_scan(wchar_t *const *roots, const size_t *root_lens, size_t
         if (stop && *stop) { aborted = true; break; }
         ScanJob job = queue[qhead++];
         pat.len = 0;
-        wb_push_slice(&pat, (const uint16_t *)job.dir, job.dir_len);
+        bool has_ext = (job.dir_len >= 4 && job.dir[0] == L'\\' && job.dir[1] == L'\\' &&
+                        job.dir[2] == L'?' && job.dir[3] == L'\\');
+        if (job.dir_len >= 240 && !has_ext) {
+            if (job.dir_len >= 2 && job.dir[0] == L'\\' && job.dir[1] == L'\\') {
+                wb_push_wstr(&pat, L"\\\\?\\UNC\\");
+                wb_push_slice(&pat, (const uint16_t *)(job.dir + 2), job.dir_len - 2);
+            } else if (job.dir_len >= 2 && job.dir[1] == L':') {
+                wb_push_wstr(&pat, L"\\\\?\\");
+                wb_push_slice(&pat, (const uint16_t *)job.dir, job.dir_len);
+            } else {
+                wb_push_slice(&pat, (const uint16_t *)job.dir, job.dir_len);
+            }
+            for (size_t i = 0; i < pat.len; i++) if (pat.data[i] == L'/') pat.data[i] = L'\\';
+        } else {
+            wb_push_slice(&pat, (const uint16_t *)job.dir, job.dir_len);
+        }
         wb_push_wstr(&pat, L"\\*");
         HANDLE h = FindFirstFileExW((const wchar_t *)pat.data, FindExInfoBasic, &fd,
                                     FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
@@ -641,6 +656,17 @@ static void add_root_dedup(wchar_t ***roots, size_t **lens, size_t *n, size_t *c
     (*n)++;
 }
 
+static void rearm_watch(HANDLE *h, size_t *tag) {
+    for (int d = 0; d < 4 && *h && WaitForSingleObject(*h, 0) == WAIT_OBJECT_0; d++) {
+        if (!FindNextChangeNotification(*h)) {
+            FindCloseChangeNotification(*h);
+            *h = NULL;
+            *tag = 99;
+            return;
+        }
+    }
+}
+
 static DWORD WINAPI indexer_thread(LPVOID param) {
     IndexerInit *init = (IndexerInit *)param;
     Indexer *ix = init->ix;
@@ -714,6 +740,9 @@ static DWORD WINAPI indexer_thread(LPVOID param) {
         if (ix->stop) goto exit_thread;
         InterlockedExchange(&ix->scanning, 1);
         InterlockedExchange(&ix->dirty, 0);
+        for (size_t i = 2; i < n_wait; i++) {
+            if (wait_tag[i] == 2) rearm_watch(&wait_h[i], &wait_tag[i]);
+        }
         FileIndex *idx = fi_scan(roots, root_lens, n_roots, max_files, &ix->stop);
         if (ix->stop || !idx) {
             fi_release(idx);
@@ -730,27 +759,49 @@ static DWORD WINAPI indexer_thread(LPVOID param) {
 
         bool do_rescan = false;
         while (!do_rescan) {
-            DWORD r = WaitForMultipleObjects((DWORD)n_wait, wait_h, FALSE, INFINITE);
-            if (r >= WAIT_OBJECT_0 + (DWORD)n_wait) {
+            bool files_dirty = InterlockedCompareExchange(&ix->dirty, 0, 0) != 0;
+            bool apps_dirty = InterlockedCompareExchange(&ix->apps_dirty, 0, 0) != 0;
+            if (!apps_dirty) {
+                for (size_t i = 2; i < n_wait; i++) {
+                    if (wait_tag[i] == 3) rearm_watch(&wait_h[i], &wait_tag[i]);
+                }
+            }
+            HANDLE active_h[MAXIMUM_WAIT_OBJECTS];
+            size_t active_map[MAXIMUM_WAIT_OBJECTS];
+            DWORD n_active = 0;
+            active_h[n_active] = wait_h[0]; active_map[n_active++] = 0;
+            active_h[n_active] = wait_h[1]; active_map[n_active++] = 1;
+            for (size_t i = 2; i < n_wait && n_active < MAXIMUM_WAIT_OBJECTS; i++) {
+                if (!wait_h[i]) continue;
+                if (wait_tag[i] == 2 && !files_dirty) {
+                    active_h[n_active] = wait_h[i];
+                    active_map[n_active++] = i;
+                } else if (wait_tag[i] == 3 && !apps_dirty) {
+                    active_h[n_active] = wait_h[i];
+                    active_map[n_active++] = i;
+                }
+            }
+            DWORD r = WaitForMultipleObjects(n_active, active_h, FALSE, INFINITE);
+            if (r >= WAIT_OBJECT_0 + n_active) {
                 Sleep(500);
                 continue;
             }
-            size_t k = r - WAIT_OBJECT_0;
+            size_t k = active_map[r - WAIT_OBJECT_0];
             if (wait_tag[k] == 0) goto exit_thread;
             if (wait_tag[k] == 1) {
                 if (InterlockedCompareExchange(&ix->dirty, 0, 0) != 0) do_rescan = true;
             } else if (wait_tag[k] == 2) {
                 InterlockedExchange(&ix->dirty, 1);
-                FindNextChangeNotification(wait_h[k]);
-            } else {
+            } else if (wait_tag[k] == 3) {
                 InterlockedExchange(&ix->apps_dirty, 1);
-                FindNextChangeNotification(wait_h[k]);
             }
         }
     }
 
 exit_thread:
-    for (size_t i = 2; i < n_wait; i++) FindCloseChangeNotification(wait_h[i]);
+    for (size_t i = 2; i < n_wait; i++) {
+        if (wait_h[i]) FindCloseChangeNotification(wait_h[i]);
+    }
     free(wait_h);
     free(wait_tag);
     for (size_t i = 0; i < n_roots; i++) free(roots[i]);

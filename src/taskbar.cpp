@@ -247,6 +247,7 @@ public:
         void *mem = alloc_zero(sizeof(LyarisFactory));
         return mem ? new (mem) LyarisFactory() : nullptr;
     }
+    LyarisFactory() { InterlockedIncrement(&g_mod_refs); }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
         if (!ppv) return E_POINTER;
         if (guid_eq(riid, kIID_IUnknown) || guid_eq(riid, kIID_IClassFactory)) {
@@ -260,7 +261,10 @@ public:
     ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&m_ref)); }
     ULONG STDMETHODCALLTYPE Release() override {
         ULONG r = static_cast<ULONG>(InterlockedDecrement(&m_ref));
-        if (r == 0) free_mem(this);
+        if (r == 0) {
+            InterlockedDecrement(&g_mod_refs);
+            free_mem(this);
+        }
         return r;
     }
     HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown *outer, REFIID riid, void **ppv) override {

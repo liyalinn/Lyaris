@@ -210,6 +210,179 @@ static int helper_fs(int argc, wchar_t **argv) {
     return sh_mark_fullscreen(hv, is_fs) ? 0 : 1;
 }
 
+static bool env_lyaris_nocreate(const wchar_t *var, WBuf *out) {
+    wchar_t buf[MAX_PATH * 2];
+    DWORD n = GetEnvironmentVariableW(var, buf, (DWORD)(sizeof(buf) / sizeof(buf[0])));
+    if (n == 0 || n >= sizeof(buf) / sizeof(buf[0])) return false;
+    while (n > 0 && buf[n - 1] == L'\\') n--;
+    return wb_push_slice(out, (const uint16_t *)buf, n) && wb_push_wstr(out, L"\\Lyaris");
+}
+
+static void delete_dir_tree_w(const wchar_t *dir) {
+    DWORD a = GetFileAttributesW(dir);
+    if (a == INVALID_FILE_ATTRIBUTES) return;
+    if ((a & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        if (a & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(dir, FILE_ATTRIBUTE_NORMAL);
+        if (!DeleteFileW(dir) && is_elevated()) MoveFileExW(dir, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+        return;
+    }
+    if ((a & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        WBuf pat = {0};
+        if (wb_push_wstr(&pat, dir) && wb_push_wstr(&pat, L"\\*")) {
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileW((const wchar_t *)pat.data, &fd);
+            if (h != INVALID_HANDLE_VALUE) {
+                do {
+                    if ((fd.cFileName[0] == L'.' && fd.cFileName[1] == 0) ||
+                        (fd.cFileName[0] == L'.' && fd.cFileName[1] == L'.' && fd.cFileName[2] == 0)) {
+                        continue;
+                    }
+                    WBuf sub = {0};
+                    if (wb_push_wstr(&sub, dir) && wb_push_char(&sub, L'\\') && wb_push_wstr(&sub, fd.cFileName)) {
+                        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                            delete_dir_tree_w((const wchar_t *)sub.data);
+                        } else {
+                            if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) {
+                                SetFileAttributesW((const wchar_t *)sub.data, FILE_ATTRIBUTE_NORMAL);
+                            }
+                            if (!DeleteFileW((const wchar_t *)sub.data) && is_elevated()) {
+                                MoveFileExW((const wchar_t *)sub.data, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+                            }
+                        }
+                    }
+                    wb_free(&sub);
+                } while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+        }
+        wb_free(&pat);
+    }
+    if (!RemoveDirectoryW(dir) && is_elevated()) {
+        MoveFileExW(dir, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+}
+
+static int helper_uninstall(void) {
+    WBuf exe = {0};
+    if (!current_exe_path(&exe)) { wb_free(&exe); return 1; }
+
+    WBuf loc = {0}, roam = {0};
+    env_lyaris_nocreate(L"LOCALAPPDATA", &loc);
+    env_lyaris_nocreate(L"APPDATA", &roam);
+
+    bool need_policy = shell_policy_any_set();
+    bool need_tb = false;
+    if (loc.len > 0) {
+        WBuf p = {0};
+        if (wb_push_slice(&p, loc.data, loc.len) && wb_push_wstr(&p, L"\\config.ini")) {
+            ByteBuf raw = {0};
+            if (read_file_all((const wchar_t *)p.data, &raw)) {
+                Config cfg = {0};
+                config_parse(&cfg, (const char *)raw.data, raw.len);
+                if (cfg.disable_windows_start) { need_policy = true; need_tb = true; }
+                config_free(&cfg);
+            }
+            bb_free(&raw);
+        }
+        p.len = 0;
+        if (wb_push_slice(&p, loc.data, loc.len) && wb_push_wstr(&p, L"\\lyaris_tb.dll")) {
+            if (GetFileAttributesW((const wchar_t *)p.data) != INVALID_FILE_ATTRIBUTES) need_tb = true;
+        }
+        wb_free(&p);
+    }
+
+    ui_signal_running(WM_APP_QUIT);
+    for (int i = 0; i < 50 && FindWindowW(LYARIS_CLASS, NULL); i++) Sleep(50);
+
+    const wchar_t *qargs[] = { L"/Query", L"/TN", L"Lyaris" };
+    const wchar_t *dargs[] = { L"/Delete", L"/F", L"/TN", L"Lyaris" };
+    bool task_left = false;
+    if (run_quiet(L"schtasks.exe", qargs, 3)) {
+        if (!run_quiet(L"schtasks.exe", dargs, 4)) task_left = true;
+    }
+
+    if (!is_elevated() && (need_policy || task_left)) {
+        WBuf cmd = {0};
+        wb_push_wstr(&cmd, L"@\"");
+        wb_push_slice(&cmd, exe.data, exe.len);
+        wb_push_wstr(&cmd, L"\" --uninstall");
+        int32_t ok = sh_run(cmd.data, (const uint16_t *)L"runas");
+        wb_free(&cmd);
+        wb_free(&loc);
+        wb_free(&roam);
+        wb_free(&exe);
+        return ok ? 0 : 1;
+    }
+
+    if (need_tb) {
+        if (is_elevated()) {
+            const wchar_t *targs[] = { L"--taskbar", L"show" };
+            HANDLE h = spawn_unelevated((const wchar_t *)exe.data, targs, 2, CREATE_NO_WINDOW);
+            if (h) {
+                WaitForSingleObject(h, 4000);
+                CloseHandle(h);
+            }
+        } else {
+            wchar_t *targs[2] = { (wchar_t *)L"--taskbar", (wchar_t *)L"show" };
+            helper_taskbar(2, targs);
+        }
+        Sleep(250);
+    }
+
+    if (need_policy) {
+        wchar_t *pargs[2] = { (wchar_t *)L"--shell-policy", (wchar_t *)L"off" };
+        helper_shell_policy(2, pargs);
+    }
+
+    if (loc.len > 0) delete_dir_tree_w((const wchar_t *)loc.data);
+    if (roam.len > 0) delete_dir_tree_w((const wchar_t *)roam.data);
+
+    size_t slash = exe.len;
+    while (slash > 0 && exe.data[slash - 1] != L'\\' && exe.data[slash - 1] != L'/') slash--;
+    bool rm_parent = false;
+    if (slash > 1) {
+        size_t p_end = slash - 1;
+        size_t p_st = p_end;
+        while (p_st > 0 && exe.data[p_st - 1] != L'\\' && exe.data[p_st - 1] != L'/') p_st--;
+        if (p_end - p_st == 6 && _wcsnicmp((const wchar_t *)(exe.data + p_st), L"Lyaris", 6) == 0) {
+            rm_parent = true;
+        }
+    }
+
+    WBuf cmd = {0};
+    wb_push_wstr(&cmd, L"cmd.exe /c \"ping 127.0.0.1 -n 2 >nul & del /f /q \"");
+    wb_push_slice(&cmd, exe.data, exe.len);
+    wb_push_wstr(&cmd, L"\"");
+    if (loc.len > 0) {
+        wb_push_wstr(&cmd, L" & rmdir /s /q \"");
+        wb_push_slice(&cmd, loc.data, loc.len);
+        wb_push_wstr(&cmd, L"\" 2>nul");
+    }
+    if (rm_parent) {
+        wb_push_wstr(&cmd, L" & rmdir \"");
+        wb_push_slice(&cmd, exe.data, slash - 1);
+        wb_push_wstr(&cmd, L"\" 2>nul");
+    }
+    wb_push_wstr(&cmd, L"\"");
+
+    STARTUPINFOW si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+    if (CreateProcessW(NULL, (LPWSTR)cmd.data, NULL, NULL, FALSE,
+                       CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    wb_free(&cmd);
+    wb_free(&loc);
+    wb_free(&roam);
+    wb_free(&exe);
+    return 0;
+}
+
 void WINAPI LyarisEntry(void) {
     int argc = 0;
     wchar_t **argv = parse_argv_w(GetCommandLineW(), &argc);
@@ -236,6 +409,8 @@ void WINAPI LyarisEntry(void) {
             rc = helper_shell_policy(sub_argc, sub_argv);
         } else if (_wcsicmp(sub_argv[0], L"--quit") == 0) {
             ui_signal_running(WM_APP_QUIT);
+        } else if (_wcsicmp(sub_argv[0], L"--uninstall") == 0) {
+            rc = helper_uninstall();
         } else if (_wcsicmp(sub_argv[0], L"--background") == 0) {
             ui_run(false);
         } else {
