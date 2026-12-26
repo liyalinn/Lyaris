@@ -1276,9 +1276,7 @@ void favorites_load(Favorites *f) {
     } else {
 
         const char *cfg = "lyaris:settings";
-        const char *ex = "lyaris:exit";
         favorites_push_raw(f, FAV_COMMAND, (const uint8_t *)cfg, strlen(cfg));
-        favorites_push_raw(f, FAV_COMMAND, (const uint8_t *)ex, strlen(ex));
         favorites_save(f);
     }
     bb_shrink(&f->pool);

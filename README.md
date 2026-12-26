@@ -69,8 +69,9 @@ Open **Configure** directly inside Lyaris.
 | `Back` | `Ctrl+B` | Key combo or `None` |
 | `Reset Default` | `Ctrl+D` | Key combo or `None` |
 | `Extra Folders` | `0` | Folder picker list |
-| `Custom Commands` | `41` | `Name \| aliases = command` (`@` hides console) |
+| `Custom Commands` | `40` | `Name \| aliases = command` (`@` hides console) |
 | `Hidden Items` | `0` | File picker list |
+| `Quit` | — | Exit Lyaris |
 
 > **`Disable Windows Start`:** Disables `WSearch`, sets registry policies to prevent `StartMenuExperienceHost.exe` and `SearchHost.exe` from launching, and injects `lyaris_tb.dll` into `explorer.exe` to hide the Start button.
 

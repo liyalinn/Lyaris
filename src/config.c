@@ -521,7 +521,6 @@ static const char kDefaultCmdsPacked[] =
     "Empty Recycle Bin\0recycle bin,empty trash,clear bin\0@powershell.exe -NoProfile -Command Clear-RecycleBin -Force -ErrorAction SilentlyContinue\0"
     "Restart Explorer\0reload explorer\0@cmd.exe /c taskkill /f /im explorer.exe & start \"\" explorer.exe\0"
     "Configure\0lyaris settings,lyaris config,config,settings\0lyaris:settings\0"
-    "Exit\0quit\0lyaris:exit\0"
     "Control Panel\0control\0control.exe\0"
     "Device Manager\0devmgmt\0devmgmt.msc\0"
     "Disk Management\0diskmgmt,partitions\0diskmgmt.msc\0"

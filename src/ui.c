@@ -18,6 +18,7 @@
 #define GLYPH_TASKBAR   0xE7F4u
 #define GLYPH_POWER     0xE7E8u
 #define GLYPH_MEM       0xE950u
+#define GLYPH_EXIT      0xE8BBu
 
 #define LY_DWMWA_TRANSITIONS_FORCEDISABLED 3u
 #define LY_DWMWA_USE_IMMERSIVE_DARK_MODE   20u
@@ -377,6 +378,7 @@ typedef enum {
     SET_SUB_ROOTS,
     SET_SUB_COMMANDS,
     SET_SUB_HIDDEN,
+    SET_EXIT,
     SET_COUNT
 } SettingId;
 
@@ -1020,6 +1022,9 @@ static void ui_build_settings_rows(Ui *u) {
                 case SET_SUB_HIDDEN:
                     lbl = "Hidden Items"; fmt_count_chev(val, c->n_hidden);
                     gl = GLYPH_HIDE; acc = true; break;
+                case SET_EXIT:
+                    lbl = "Quit"; v = "";
+                    gl = GLYPH_EXIT; break;
                 default: break;
             }
 
@@ -1032,7 +1037,8 @@ static void ui_build_settings_rows(Ui *u) {
                     v = "";
                 }
             }
-            if (filter_matches_u8(q8, qlen, lbl, v)) {
+            if (filter_matches_u8(q8, qlen, lbl, v) ||
+                ((SettingId)sid == SET_EXIT && filter_matches_u8(q8, qlen, "exit", NULL))) {
                 cfg_rows_push_u8(u, lbl, v, gl, sid, acc);
             }
         }
@@ -2214,6 +2220,10 @@ static void ui_cycle_setting(Ui *u, SettingId sid, int dir) {
             if (u->n_cfg_rows == 0) ui_start_add_item(u);
             return;
         }
+        case SET_EXIT:
+            if (dir != 2) return;
+            DestroyWindow(u->hwnd);
+            return;
         default:
             return;
     }
@@ -2571,12 +2581,6 @@ static bool is_configure_target(const uint16_t *t, size_t len) {
            (len == ll && _wcsnicmp((const wchar_t *)t, kLoc, ll) == 0);
 }
 
-static bool is_exit_target(const uint16_t *t, size_t len) {
-    static const wchar_t kExit[] = L"lyaris:exit";
-    size_t el = (sizeof(kExit) / sizeof(wchar_t)) - 1;
-    return len == el && _wcsnicmp((const wchar_t *)t, kExit, el) == 0;
-}
-
 static void ui_activate(Ui *u, size_t idx, bool as_admin) {
     if (u->page != PAGE_SEARCH) {
         if (u->editing_setting >= 0 || u->adding_item || u->edit_sub_idx >= 0) {
@@ -2600,10 +2604,6 @@ static void ui_activate(Ui *u, size_t idx, bool as_admin) {
     size_t tlen = u->items.items[idx].target_len;
     if (kind == KIND_COMMAND && !as_admin && is_configure_target(u->items.items[idx].target, tlen)) {
         ui_enter_page(u, PAGE_SETTINGS, 0, 0);
-        return;
-    }
-    if (kind == KIND_COMMAND && is_exit_target(u->items.items[idx].target, tlen)) {
-        DestroyWindow(u->hwnd);
         return;
     }
 
