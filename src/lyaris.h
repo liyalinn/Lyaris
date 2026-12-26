@@ -173,6 +173,8 @@ typedef struct {
     char *target;
 } HiddenItem;
 
+#define DEFAULT_WEB_SEARCH_URL "https://www.google.com/search?q="
+
 typedef struct {
     char *hotkey_raw;
     OpenHotkey open_hks[MAX_HOTKEYS];
@@ -205,6 +207,7 @@ typedef struct {
     bool disable_windows_start;
     bool show_taskbar;
     bool trim_memory;
+    char *web_search_url;
 
     ThemeMode theme;
     BackdropMode backdrop;

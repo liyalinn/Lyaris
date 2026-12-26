@@ -354,6 +354,16 @@ void apps_build_exts_arg(const FileIndex *fi, WBuf *out) {
 
 #define ROOT_BIT  0x80000000u
 #define MAX_DEPTH 10u
+#define MAX_CHAIN (MAX_DEPTH + 2u)
+#ifndef IO_REPARSE_TAG_MOUNT_POINT
+#define IO_REPARSE_TAG_MOUNT_POINT 0xA0000003u
+#endif
+#ifndef IO_REPARSE_TAG_SYMLINK
+#define IO_REPARSE_TAG_SYMLINK 0xA000000Cu
+#endif
+#ifndef IO_REPARSE_TAG_GLOBAL_REPARSE
+#define IO_REPARSE_TAG_GLOBAL_REPARSE 0xA0000019u
+#endif
 
 uint32_t fi_char_mask(const uint8_t *s, size_t len) {
     uint32_t m = 0;
@@ -398,16 +408,20 @@ uint32_t fi_depth(const FileIndex *fi, size_t i) {
 }
 
 void fi_full_path(const FileIndex *fi, size_t i, WBuf *out) {
-    size_t chain[12];
+    size_t chain[MAX_CHAIN];
     chain[0] = i;
     size_t len = 1;
     uint32_t p = fi->entries[i].parent;
-    while ((p & ROOT_BIT) == 0 && len < 12) {
+    while ((p & ROOT_BIT) == 0 && len < MAX_CHAIN) {
         chain[len++] = p;
         p = fi->entries[p].parent;
     }
-    size_t root = (size_t)(p & ~ROOT_BIT);
-    wb_push_slice(out, (const uint16_t *)fi->roots[root], fi->root_lens[root]);
+    if ((p & ROOT_BIT) != 0) {
+        size_t root = (size_t)(p & ~ROOT_BIT);
+        if (root < fi->n_roots) {
+            wb_push_slice(out, (const uint16_t *)fi->roots[root], fi->root_lens[root]);
+        }
+    }
     for (size_t k = len; k > 0; k--) {
         if (out->len == 0 || out->data[out->len - 1] != L'\\') wb_push_char(out, L'\\');
         uint16_t nl = 0;
@@ -470,24 +484,29 @@ static FileIndex *fi_scan(wchar_t *const *roots, const size_t *root_lens, size_t
     FileIndex *fi = (FileIndex *)calloc(1, sizeof(FileIndex));
     if (!fi) return NULL;
     fi->refcount = 1;
-    fi->n_roots = n_roots;
     if (n_roots > 0) {
-        fi->roots = (wchar_t **)malloc(n_roots * sizeof(wchar_t *));
-        fi->root_lens = (size_t *)malloc(n_roots * sizeof(size_t));
+        fi->roots = (wchar_t **)calloc(n_roots, sizeof(wchar_t *));
+        fi->root_lens = (size_t *)calloc(n_roots, sizeof(size_t));
+        if (!fi->roots || !fi->root_lens) { fi_release(fi); return NULL; }
+        fi->n_roots = n_roots;
         for (size_t i = 0; i < n_roots; i++) {
             fi->roots[i] = xwcsdup_n((const uint16_t *)roots[i], root_lens[i]);
-            fi->root_lens[i] = root_lens[i];
+            fi->root_lens[i] = fi->roots[i] ? root_lens[i] : 0;
         }
     }
 
     bb_reserve(&fi->names, 64 * 1024);
     size_t ecap = max_files < 4096 ? max_files : 4096;
+    if (ecap == 0) ecap = 1;
     fi->entries = (FileEntry *)malloc(ecap * sizeof(FileEntry));
+    if (!fi->entries) { fi_release(fi); return NULL; }
 
     size_t qcap = n_roots + 64, qhead = 0, qtail = 0;
     ScanJob *queue = (ScanJob *)malloc(qcap * sizeof(ScanJob));
+    if (!queue) { fi_release(fi); return NULL; }
     for (size_t i = 0; i < n_roots; i++) {
-        queue[qtail++] = (ScanJob){ ROOT_BIT | (uint32_t)i, xwcsdup_n((const uint16_t *)roots[i], root_lens[i]), root_lens[i], 0 };
+        wchar_t *d = xwcsdup_n((const uint16_t *)roots[i], root_lens[i]);
+        if (d) queue[qtail++] = (ScanJob){ ROOT_BIT | (uint32_t)i, d, root_lens[i], 0 };
     }
 
     WIN32_FIND_DATAW fd;
@@ -549,7 +568,11 @@ static FileIndex *fi_scan(wchar_t *const *roots, const size_t *root_lens, size_t
                         (uint16_t)(filetime_days(fd.ftLastWriteTime) | (is_dir ? DIR_BIT : 0)),
                         fi_char_mask(fi->names.data + off, len)
                     };
-                    if (is_dir && job.depth < MAX_DEPTH && !(attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    bool skip_reparse = (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+                                        (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
+                                         fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT ||
+                                         fd.dwReserved0 == IO_REPARSE_TAG_GLOBAL_REPARSE);
+                    if (is_dir && job.depth < MAX_DEPTH && !skip_reparse) {
                         if (qtail == qcap) {
 
                             if (qhead > qcap / 2) {
@@ -558,9 +581,9 @@ static FileIndex *fi_scan(wchar_t *const *roots, const size_t *root_lens, size_t
                                 qhead = 0;
                                 qtail = rem;
                             } else {
-                                qcap *= 2;
-                                ScanJob *nq = (ScanJob *)realloc(queue, qcap * sizeof(ScanJob));
-                                if (nq) queue = nq;
+                                size_t ncap = qcap * 2;
+                                ScanJob *nq = (ScanJob *)realloc(queue, ncap * sizeof(ScanJob));
+                                if (nq) { queue = nq; qcap = ncap; }
                             }
                         }
                         if (qtail < qcap) {
@@ -650,9 +673,14 @@ static void add_root_dedup(wchar_t ***roots, size_t **lens, size_t *n, size_t *c
     }
     *n = w;
     if (*n == *cap) {
-        *cap = *cap ? *cap * 2 : 16;
-        *roots = (wchar_t **)realloc(*roots, *cap * sizeof(wchar_t *));
-        *lens = (size_t *)realloc(*lens, *cap * sizeof(size_t));
+        size_t ncap = *cap ? *cap * 2 : 16;
+        wchar_t **nr = (wchar_t **)realloc(*roots, ncap * sizeof(wchar_t *));
+        if (!nr) { free(dup); return; }
+        *roots = nr;
+        size_t *nl = (size_t *)realloc(*lens, ncap * sizeof(size_t));
+        if (!nl) { free(dup); return; }
+        *lens = nl;
+        *cap = ncap;
     }
     (*roots)[*n] = dup;
     (*lens)[*n] = plen;
@@ -722,6 +750,10 @@ static DWORD WINAPI indexer_thread(LPVOID param) {
     HANDLE *wait_h = (HANDLE *)malloc(max_h * sizeof(HANDLE));
     size_t *wait_tag = (size_t *)malloc(max_h * sizeof(size_t));
     size_t n_wait = 0;
+    size_t max_files = init->max_files;
+    HWND notify_hwnd = init->notify_hwnd;
+    free(init);
+    if (!wait_h || !wait_tag) goto exit_thread;
     wait_h[n_wait] = ix->stop_evt;   wait_tag[n_wait++] = 0;
     wait_h[n_wait] = ix->rescan_evt; wait_tag[n_wait++] = 1;
 
@@ -734,10 +766,6 @@ static DWORD WINAPI indexer_thread(LPVOID param) {
         HANDLE h = FindFirstChangeNotificationW(menus[i], TRUE, filter);
         if (h != INVALID_HANDLE_VALUE) { wait_h[n_wait] = h; wait_tag[n_wait++] = 3; }
     }
-
-    size_t max_files = init->max_files;
-    HWND notify_hwnd = init->notify_hwnd;
-    free(init);
 
     for (;;) {
         if (ix->stop) goto exit_thread;
@@ -821,20 +849,33 @@ Indexer *indexer_spawn(HWND notify_hwnd, const Config *cfg) {
     ix->dirty = 1;
     ix->rescan_evt = CreateEventW(NULL, FALSE, FALSE, NULL);
     ix->stop_evt = CreateEventW(NULL, TRUE, FALSE, NULL);
-
     IndexerInit *init = (IndexerInit *)calloc(1, sizeof(IndexerInit));
+    if (!ix->rescan_evt || !ix->stop_evt || !init) {
+        free(init);
+        if (ix->rescan_evt) CloseHandle(ix->rescan_evt);
+        if (ix->stop_evt) CloseHandle(ix->stop_evt);
+        free(ix);
+        return NULL;
+    }
     init->ix = ix;
     init->notify_hwnd = notify_hwnd;
     init->user_folders = cfg->index_user_folders;
     init->max_files = cfg->max_files;
     if (cfg->n_extra_roots > 0) {
         init->extra_roots = (wchar_t **)malloc(cfg->n_extra_roots * sizeof(wchar_t *));
-        for (size_t i = 0; i < cfg->n_extra_roots; i++) {
-            init->extra_roots[i] = xwcsdup_n((const uint16_t *)cfg->extra_roots[i], wcslen(cfg->extra_roots[i]));
+        if (init->extra_roots) {
+            for (size_t i = 0; i < cfg->n_extra_roots; i++) {
+                wchar_t *d = xwcsdup_n((const uint16_t *)cfg->extra_roots[i], wcslen(cfg->extra_roots[i]));
+                if (d) init->extra_roots[init->n_extra++] = d;
+            }
         }
-        init->n_extra = cfg->n_extra_roots;
     }
     ix->thread = CreateThread(NULL, 256 * 1024, indexer_thread, init, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (!ix->thread) {
+        for (size_t i = 0; i < init->n_extra; i++) free(init->extra_roots[i]);
+        free(init->extra_roots);
+        free(init);
+    }
     return ix;
 }
 
@@ -930,6 +971,12 @@ static void history_rebuild_names(History *h) {
     }
     h->name_offs = (uint32_t *)malloc(u * sizeof(uint32_t));
     h->name_lens = (uint16_t *)malloc(u * sizeof(uint16_t));
+    if (!h->name_offs || !h->name_lens) {
+        free(h->name_offs); h->name_offs = NULL;
+        free(h->name_lens); h->name_lens = NULL;
+        free(tmp);
+        return;
+    }
     for (size_t i = 0; i < u; i++) {
         h->name_offs[i] = tmp[i].off;
         h->name_lens[i] = tmp[i].len;
@@ -1099,8 +1146,11 @@ void history_bump(History *h, const uint16_t *target, size_t len) {
         h->recs[idx].last = now;
     } else {
         if (h->n_recs == h->cap_recs) {
-            h->cap_recs = h->cap_recs ? h->cap_recs * 2 : 32;
-            h->recs = (HistRec *)realloc(h->recs, h->cap_recs * sizeof(HistRec));
+            size_t nc = h->cap_recs ? h->cap_recs * 2 : 32;
+            HistRec *nr = (HistRec *)realloc(h->recs, nc * sizeof(HistRec));
+            if (!nr) { bb_free(&kb); return; }
+            h->recs = nr;
+            h->cap_recs = nc;
         }
         if (idx < h->n_recs) {
             memmove(&h->recs[idx + 1], &h->recs[idx], (h->n_recs - idx) * sizeof(HistRec));
@@ -1185,8 +1235,11 @@ static void favorites_push_raw(Favorites *f, FavKind kind, const uint8_t *raw, s
         }
     }
     if (f->n_items == f->cap_items) {
-        f->cap_items = f->cap_items ? f->cap_items * 2 : 16;
-        f->items = (FavRec *)realloc(f->items, f->cap_items * sizeof(FavRec));
+        size_t nc = f->cap_items ? f->cap_items * 2 : 16;
+        FavRec *nf = (FavRec *)realloc(f->items, nc * sizeof(FavRec));
+        if (!nf) return;
+        f->items = nf;
+        f->cap_items = nc;
     }
     uint32_t off = (uint32_t)f->pool.len;
     bb_push_bytes(&f->pool, raw, rlen);
@@ -1223,7 +1276,9 @@ void favorites_load(Favorites *f) {
     } else {
 
         const char *cfg = "lyaris:settings";
+        const char *ex = "lyaris:exit";
         favorites_push_raw(f, FAV_COMMAND, (const uint8_t *)cfg, strlen(cfg));
+        favorites_push_raw(f, FAV_COMMAND, (const uint8_t *)ex, strlen(ex));
         favorites_save(f);
     }
     bb_shrink(&f->pool);
@@ -1290,6 +1345,14 @@ bool favorites_toggle(Favorites *f, FavKind kind, const uint16_t *target, size_t
             memmove(&f->items[pos], &f->items[pos + 1], (f->n_items - pos - 1) * sizeof(FavRec));
         }
         f->n_items--;
+        ByteBuf np = {0};
+        for (size_t i = 0; i < f->n_items; i++) {
+            uint32_t noff = (uint32_t)np.len;
+            bb_push_bytes(&np, f->pool.data + f->items[i].off, f->items[i].len);
+            f->items[i].off = noff;
+        }
+        bb_free(&f->pool);
+        f->pool = np;
         added = false;
     } else {
         favorites_push_raw(f, kind, kb.data, kb.len);

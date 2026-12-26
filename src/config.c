@@ -521,6 +521,7 @@ static const char kDefaultCmdsPacked[] =
     "Empty Recycle Bin\0recycle bin,empty trash,clear bin\0@powershell.exe -NoProfile -Command Clear-RecycleBin -Force -ErrorAction SilentlyContinue\0"
     "Restart Explorer\0reload explorer\0@cmd.exe /c taskkill /f /im explorer.exe & start \"\" explorer.exe\0"
     "Configure\0lyaris settings,lyaris config,config,settings\0lyaris:settings\0"
+    "Exit\0quit\0lyaris:exit\0"
     "Control Panel\0control\0control.exe\0"
     "Device Manager\0devmgmt\0devmgmt.msc\0"
     "Disk Management\0diskmgmt,partitions\0diskmgmt.msc\0"
@@ -689,6 +690,7 @@ void config_init_default(Config *c) {
     c->disable_windows_start = false;
     c->show_taskbar = true;
     c->trim_memory = true;
+    c->web_search_url = xstrdup(DEFAULT_WEB_SEARCH_URL);
 
     c->theme = THEME_AUTO;
     c->backdrop = BACKDROP_GLASS;
@@ -721,6 +723,7 @@ void config_free(Config *c) {
     free(c->hk_default_raw);
     free(c->font);
     free(c->placeholder);
+    free(c->web_search_url);
     for (size_t i = 0; i < c->n_extra_roots; i++) free(c->extra_roots[i]);
     free(c->extra_roots);
     config_clear_commands(c);
@@ -902,7 +905,8 @@ void config_parse(Config *c, const char *text, size_t len) {
         char key[64];
         if (klen == 0 || klen >= sizeof(key)) continue;
         ascii_lower_copy(key, ktok, klen);
-        bool keep_raw = (strcmp(key, "placeholder") == 0 || strcmp(key, "font") == 0 || strcmp(key, "extra_roots") == 0);
+        bool keep_raw = (strcmp(key, "placeholder") == 0 || strcmp(key, "font") == 0 ||
+                         strcmp(key, "extra_roots") == 0 || strcmp(key, "web_search_url") == 0);
         const char *vtok = keep_raw
             ? trim_ascii_slice(vraw, vraw_len, &vlen)
             : strip_inline_comment(vraw, vraw_len, &vlen);
@@ -963,6 +967,9 @@ void config_parse(Config *c, const char *text, size_t len) {
             replace_str(&c->font, val, vlen);
         } else if (strcmp(key, "placeholder") == 0) {
             replace_str(&c->placeholder, val, vlen);
+        } else if (strcmp(key, "web_search_url") == 0) {
+            if (vlen > 0) replace_str(&c->web_search_url, val, vlen);
+            else replace_str(&c->web_search_url, DEFAULT_WEB_SEARCH_URL, strlen(DEFAULT_WEB_SEARCH_URL));
         } else if (strcmp(key, "extra_roots") == 0) {
             for (size_t i = 0; i < c->n_extra_roots; i++) free(c->extra_roots[i]);
             free(c->extra_roots);
@@ -1086,6 +1093,7 @@ bool config_save(const Config *c) {
     push_kv(&body, "start_at_login", c->start_at_login ? "true" : "false");
     push_kv(&body, "trim_memory", c->trim_memory ? "true" : "false");
     push_kv(&body, "disable_windows_start", c->disable_windows_start ? "true" : "false");
+    push_kv(&body, "web_search_url", (c->web_search_url && c->web_search_url[0]) ? c->web_search_url : DEFAULT_WEB_SEARCH_URL);
 
     bb_push_str(&body, "[hotkeys]\n");
     push_kv(&body, "open", c->hotkey_raw);

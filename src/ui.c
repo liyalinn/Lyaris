@@ -115,6 +115,7 @@ typedef struct {
 typedef BOOL(WINAPI *PFN_Swca)(HWND, WindowCompositionAttribData *);
 typedef BOOL(WINAPI *PFN_SetDpiCtx)(HANDLE);
 typedef UINT(WINAPI *PFN_GetDpiForWin)(HWND);
+typedef HRESULT(WINAPI *PFN_GetDpiForMon)(HMONITOR, int, UINT *, UINT *);
 
 typedef struct {
     DWORD dwStyle;
@@ -189,6 +190,21 @@ static uint32_t get_window_dpi(HWND hwnd) {
         if (d >= 96) return (uint32_t)d;
     }
     return 96u;
+}
+
+static uint32_t get_monitor_dpi(HMONITOR mon, HWND fallback_hwnd) {
+    static PFN_GetDpiForMon fn = NULL;
+    static bool resolved = false;
+    if (!resolved) {
+        resolved = true;
+        HMODULE sc = LoadLibraryW(L"shcore.dll");
+        if (sc) fn = (PFN_GetDpiForMon)(void *)GetProcAddress(sc, "GetDpiForMonitor");
+    }
+    if (fn && mon) {
+        UINT dx = 0, dy = 0;
+        if (SUCCEEDED(fn(mon, 0, &dx, &dy)) && dx >= 96) return (uint32_t)dx;
+    }
+    return get_window_dpi(fallback_hwnd);
 }
 
 static bool system_dark(void) {
@@ -344,6 +360,7 @@ typedef enum {
     SET_POS_Y,
     SET_FONT,
     SET_PLACEHOLDER,
+    SET_WEB_SEARCH_URL,
     SET_INDEX_USER,
     SET_MAX_FILES,
     SET_HK_OPEN,
@@ -952,6 +969,10 @@ static void ui_build_settings_rows(Ui *u) {
                     lbl = "Placeholder";
                     v = (c->placeholder && c->placeholder[0]) ? c->placeholder : "(blank)";
                     gl = GLYPH_FONT; break;
+                case SET_WEB_SEARCH_URL:
+                    lbl = "Web Search URL";
+                    v = (c->web_search_url && c->web_search_url[0]) ? c->web_search_url : DEFAULT_WEB_SEARCH_URL;
+                    gl = GLYPH_WEB; break;
                 case SET_INDEX_USER:
                     lbl = "Index User Folders"; v = c->index_user_folders ? "On" : "Off";
                     gl = GLYPH_FOLDER; acc = c->index_user_folders; break;
@@ -1150,6 +1171,7 @@ static const wchar_t *ui_active_placeholder(const Ui *u, size_t *len_out) {
             case SET_POS_X:
             case SET_POS_Y:     s = L"-100 - 100"; break;
             case SET_MAX_FILES: s = L"1000 - 2000000"; break;
+            case SET_WEB_SEARCH_URL: s = L"https://www.google.com/search?q="; break;
             default:            s = L""; break;
         }
     } else if (u->edit_sub_idx >= 0) {
@@ -1773,9 +1795,7 @@ static void ui_show(Ui *u) {
     memset(&mi, 0, sizeof(mi));
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(mon, &mi);
-    SetWindowPos(u->hwnd, NULL, mi.rcWork.left, mi.rcWork.top, 0, 0,
-                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
-    ui_set_monitor_metrics(u, mi.rcWork, get_window_dpi(u->hwnd));
+    ui_set_monitor_metrics(u, mi.rcWork, get_monitor_dpi(mon, u->hwnd));
     if (!u->has_fonts) ui_rebuild_fonts(u);
     ui_apply_theme(u);
 
@@ -2039,6 +2059,15 @@ static void ui_start_edit_setting(Ui *u, SettingId sid) {
             u->text_len = cl;
             u->text[cl] = 0;
         }
+    } else if (sid == SET_WEB_SEARCH_URL) {
+        const char *ws = (u->cfg.web_search_url && u->cfg.web_search_url[0]) ? u->cfg.web_search_url : DEFAULT_WEB_SEARCH_URL;
+        WBuf w = {0};
+        utf8_to_wbuf(ws, strlen(ws), &w);
+        size_t cl = w.len < MAX_TEXT ? w.len : MAX_TEXT;
+        if (cl > 0) memcpy(u->text, w.data, cl * sizeof(uint16_t));
+        u->text_len = cl;
+        u->text[cl] = 0;
+        wb_free(&w);
     } else {
         char buf[32];
         buf[0] = 0;
@@ -2144,6 +2173,7 @@ static void ui_cycle_setting(Ui *u, SettingId sid, int dir) {
             break;
         }
         case SET_PLACEHOLDER:
+        case SET_WEB_SEARCH_URL:
             if (dir != 2) return;
             ui_start_edit_setting(u, sid);
             return;
@@ -2198,8 +2228,22 @@ static bool ui_commit_hotkey_capture(Ui *u, const char *raw) {
     KeybindList *kl_slot = NULL;
     const char *def_val = NULL;
     if (u->cap_setting == SET_HK_OPEN) {
+        char *prev_raw = xstrdup(c->hotkey_raw ? c->hotkey_raw : "alt+space");
         ok = app ? config_add_hotkey(c, raw) : config_set_hotkey(c, raw);
-        if (ok) hotkey_install(u->hwnd, c->open_hks, c->n_open_hks);
+        if (ok && !hotkey_install(u->hwnd, c->open_hks, c->n_open_hks)) {
+            if (prev_raw) config_set_hotkey(c, prev_raw);
+            hotkey_install(u->hwnd, c->open_hks, c->n_open_hks);
+            MessageBeep(MB_ICONWARNING);
+            u->capturing_hk = false;
+            u->cap_append = false;
+            u->cap_win_vk = 0;
+            u->cap_mods = 0;
+            ui_refresh(u, false);
+            ui_redraw(u);
+            free(prev_raw);
+            return false;
+        }
+        free(prev_raw);
     } else if (u->cap_setting == SET_HK_QUICK) {
         ok = app ? config_add_quick_mods(c, raw) : config_set_quick_mods(c, raw);
     } else if (ui_keybind_slot(c, u->cap_setting, &raw_slot, &kl_slot, &def_val)) {
@@ -2323,12 +2367,24 @@ static void ui_reset_selected_default(Ui *u) {
             u->placeholder_u16.len = 0;
             if (u->placeholder_u16.data) u->placeholder_u16.data[0] = 0;
             break;
+        case SET_WEB_SEARCH_URL:
+            config_set_str(&c->web_search_url, DEFAULT_WEB_SEARCH_URL);
+            break;
         case SET_INDEX_USER:    c->index_user_folders = true; fx |= FX_INDEX; break;
         case SET_MAX_FILES:     c->max_files = 60000; fx |= FX_INDEX; break;
-        case SET_HK_OPEN:
+        case SET_HK_OPEN: {
+            char *prev_raw = xstrdup(c->hotkey_raw ? c->hotkey_raw : "alt+space");
             config_set_hotkey(c, "alt+space");
-            hotkey_install(u->hwnd, c->open_hks, c->n_open_hks);
+            if (!hotkey_install(u->hwnd, c->open_hks, c->n_open_hks)) {
+                if (prev_raw) config_set_hotkey(c, prev_raw);
+                hotkey_install(u->hwnd, c->open_hks, c->n_open_hks);
+                MessageBeep(MB_ICONWARNING);
+                free(prev_raw);
+                return;
+            }
+            free(prev_raw);
             break;
+        }
         case SET_HK_QUICK:      config_set_quick_mods(c, "alt"); break;
         case SET_SUB_ROOTS:     config_clear_extra_roots(c); fx |= FX_INDEX; break;
         case SET_SUB_COMMANDS:  config_reset_default_commands(c); break;
@@ -2349,6 +2405,21 @@ static bool ui_commit_inline_edit(Ui *u) {
             config_set_str(&u->cfg.placeholder, pb.data ? (const char *)pb.data : "");
             u->placeholder_u16.len = 0;
             utf8_to_wbuf(u->cfg.placeholder, strlen(u->cfg.placeholder), &u->placeholder_u16);
+            bb_free(&pb);
+            ui_save_config(u);
+            ui_refresh(u, false);
+            ui_redraw(u);
+            return true;
+        }
+        if (sid == SET_WEB_SEARCH_URL) {
+            size_t slen = 0;
+            const char *s = trim_ascii_slice(pb.data ? (const char *)pb.data : "", pb.len, &slen);
+            if (slen > 0) {
+                char *tmp = xstrndup(s, slen);
+                if (tmp) { config_set_str(&u->cfg.web_search_url, tmp); free(tmp); }
+            } else {
+                config_set_str(&u->cfg.web_search_url, DEFAULT_WEB_SEARCH_URL);
+            }
             bb_free(&pb);
             ui_save_config(u);
             ui_refresh(u, false);
@@ -2410,10 +2481,23 @@ static bool ui_commit_inline_edit(Ui *u) {
         size_t idx = (size_t)u->edit_sub_idx;
         bool updated = false;
         if (u->page == PAGE_COMMANDS) {
+            bool was_cfg = false;
+            if (idx < u->cfg.n_commands) {
+                const char *ot = u->cfg.commands[idx].target;
+                was_cfg = ascii_ieq(ot, "lyaris:settings") || ascii_ieq(ot, "%APPDATA%\\Lyaris\\config.ini") ||
+                          ascii_ieq(ot, "%LOCALAPPDATA%\\Lyaris\\config.ini");
+            }
             ByteBuf b = {0};
             wtf8_push(&b, u->text, u->text_len);
             updated = config_update_command_line(&u->cfg, idx, b.data ? (const char *)b.data : "");
             bb_free(&b);
+            if (updated && was_cfg && idx < u->cfg.n_commands) {
+                const char *nt = u->cfg.commands[idx].target;
+                if (!ascii_ieq(nt, "lyaris:settings") && !ascii_ieq(nt, "%APPDATA%\\Lyaris\\config.ini") &&
+                    !ascii_ieq(nt, "%LOCALAPPDATA%\\Lyaris\\config.ini")) {
+                    config_set_str(&u->cfg.commands[idx].target, "lyaris:settings");
+                }
+            }
         }
         u->edit_sub_idx = -1;
         ui_clear_input(u);
@@ -2487,6 +2571,12 @@ static bool is_configure_target(const uint16_t *t, size_t len) {
            (len == ll && _wcsnicmp((const wchar_t *)t, kLoc, ll) == 0);
 }
 
+static bool is_exit_target(const uint16_t *t, size_t len) {
+    static const wchar_t kExit[] = L"lyaris:exit";
+    size_t el = (sizeof(kExit) / sizeof(wchar_t)) - 1;
+    return len == el && _wcsnicmp((const wchar_t *)t, kExit, el) == 0;
+}
+
 static void ui_activate(Ui *u, size_t idx, bool as_admin) {
     if (u->page != PAGE_SEARCH) {
         if (u->editing_setting >= 0 || u->adding_item || u->edit_sub_idx >= 0) {
@@ -2512,6 +2602,10 @@ static void ui_activate(Ui *u, size_t idx, bool as_admin) {
         ui_enter_page(u, PAGE_SETTINGS, 0, 0);
         return;
     }
+    if (kind == KIND_COMMAND && is_exit_target(u->items.items[idx].target, tlen)) {
+        DestroyWindow(u->hwnd);
+        return;
+    }
 
     if (u->text_len > 0) search_hist_push(&u->search_hist, u->text, u->text_len);
     uint16_t *target = (uint16_t *)xwcsdup_n(u->items.items[idx].target, tlen);
@@ -2522,12 +2616,16 @@ static void ui_activate(Ui *u, size_t idx, bool as_admin) {
         ui_hide(u);
     } else if (kind == KIND_COMMAND || kind == KIND_RUN) {
         ui_spawn_run(u, target, tlen, as_admin);
-        if (kind == KIND_COMMAND) history_bump(&u->history, target, tlen);
         ui_hide(u);
+        if (kind == KIND_COMMAND) {
+            history_bump(&u->history, target, tlen);
+            if (u->cfg.trim_memory) ui_trim(u);
+        }
     } else {
         ui_spawn_open(u, target, tlen, as_admin);
-        history_bump(&u->history, target, tlen);
         ui_hide(u);
+        history_bump(&u->history, target, tlen);
+        if (u->cfg.trim_memory) ui_trim(u);
     }
     free(target);
 }
@@ -2806,8 +2904,17 @@ static bool ui_on_key(Ui *u, uint16_t vk) {
                 if (qstr) {
                     ByteBuf url = {0};
                     if (!detect_url(qstr, &url)) {
-                        bb_push_str(&url, "https://www.google.com/search?q=");
-                        url_encode(qstr, &url);
+                        const char *tmpl = (u->cfg.web_search_url && u->cfg.web_search_url[0])
+                            ? u->cfg.web_search_url : DEFAULT_WEB_SEARCH_URL;
+                        const char *ph = strstr(tmpl, "%s");
+                        if (ph) {
+                            bb_push_bytes(&url, tmpl, (size_t)(ph - tmpl));
+                            url_encode(qstr, &url);
+                            bb_push_str(&url, ph + 2);
+                        } else {
+                            bb_push_str(&url, tmpl);
+                            url_encode(qstr, &url);
+                        }
                     }
                     WBuf uw = {0};
                     utf8_to_wbuf((const char *)url.data, url.len, &uw);

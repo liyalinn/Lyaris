@@ -609,6 +609,56 @@ static void test_multi_hotkey_ini_and_parent_path_search(void) {
     config_free(&cfg);
 }
 
+static void test_web_search_url_exit_and_fav_compact(void) {
+    Config c;
+    config_init_default(&c);
+    CHECK(strcmp(c.web_search_url, DEFAULT_WEB_SEARCH_URL) == 0);
+    bool found_exit = false;
+    for (size_t i = 0; i < c.n_commands; i++) {
+        if (strcmp(c.commands[i].title, "Exit") == 0 &&
+            strcmp(c.commands[i].target, "lyaris:exit") == 0 &&
+            c.commands[i].n_aliases == 1 &&
+            strcmp(c.commands[i].aliases[0], "quit") == 0) {
+            found_exit = true;
+            break;
+        }
+    }
+    CHECK(found_exit);
+
+    History hist = {0};
+    Favorites favs = {0};
+    SearchCtx cx = { NULL, NULL, &hist, &favs, &c, 0 };
+    ResultList rl = {0};
+    search_run(L"quit", 4, &cx, &rl);
+    CHECK(rl.len >= 1);
+    CHECK(wcscmp((const wchar_t *)rl.items[0].title, L"Exit") == 0);
+    CHECK(wcscmp((const wchar_t *)rl.items[0].target, L"lyaris:exit") == 0);
+
+    const uint16_t t1[] = L"lyaris:exit";
+    const uint16_t t2[] = L"lyaris:settings";
+    CHECK(favorites_toggle(&favs, FAV_COMMAND, t1, wcslen((const wchar_t *)t1)) == true);
+    CHECK(favorites_toggle(&favs, FAV_COMMAND, t2, wcslen((const wchar_t *)t2)) == true);
+    size_t p_both = favs.pool.len;
+    CHECK(favorites_toggle(&favs, FAV_COMMAND, t1, wcslen((const wchar_t *)t1)) == false);
+    CHECK(favs.pool.len < p_both && favs.n_items == 1);
+    CHECK(favorites_rank(&favs, FAV_COMMAND, t2, wcslen((const wchar_t *)t2)) == 0);
+    CHECK(favorites_toggle(&favs, FAV_COMMAND, t2, wcslen((const wchar_t *)t2)) == false);
+    CHECK(favs.pool.len == 0 && favs.n_items == 0);
+
+    const char *ini1 = "[general]\nweb_search_url = https://search.brave.com/search?q=%s&a=1;2\n";
+    config_parse(&c, ini1, strlen(ini1));
+    CHECK(strcmp(c.web_search_url, "https://search.brave.com/search?q=%s&a=1;2") == 0);
+
+    const char *ini2 = "[general]\nweb_search_url =\n";
+    config_parse(&c, ini2, strlen(ini2));
+    CHECK(strcmp(c.web_search_url, DEFAULT_WEB_SEARCH_URL) == 0);
+
+    result_list_free(&rl);
+    favorites_free(&favs);
+    history_free(&hist);
+    config_free(&c);
+}
+
 int main(void) {
     printf("Running Lyaris pure-C unit tests...\n");
     RUN(test_match_tiers_ordered);
@@ -625,6 +675,7 @@ int main(void) {
     RUN(test_search_dedup_apps_and_commands);
     RUN(test_command_history_and_drive_root_path);
     RUN(test_multi_hotkey_ini_and_parent_path_search);
+    RUN(test_web_search_url_exit_and_fav_compact);
     RUN(test_fmt_and_parse_numbers);
     RUN(test_in_ui_config_mutations_and_hotkeys);
     RUN(test_config_atomic_ini_roundtrip);

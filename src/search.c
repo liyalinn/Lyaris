@@ -23,6 +23,7 @@
 #define GLYPH_PALETTE  0xE790u
 #define GLYPH_TOOL     0xE90Fu
 #define GLYPH_INFO     0xE946u
+#define GLYPH_EXIT     0xE8BBu
 
 static FavKind kind_to_fav(ItemKind k) { return item_to_fav(k); }
 
@@ -113,6 +114,7 @@ static uint16_t cmd_glyph(const char *title, const char *target) {
     if (strncmp(tbuf, "http://", 7) == 0 || strncmp(tbuf, "https://", 8) == 0) return GLYPH_WEB;
     if (strncmp(tbuf, "ms-settings:", 12) == 0 || strcmp(tbuf, "lyaris:settings") == 0 ||
         str_ends_ci(tbuf, tcl, "config.ini") || str_ends_ci(tbuf, tcl, ".cpl")) return GLYPH_SETTINGS;
+    if (strcmp(tbuf, "lyaris:exit") == 0) return GLYPH_EXIT;
     return GLYPH_RUN;
 }
 

@@ -6,13 +6,13 @@ A minimal native application and file launcher for Windows 11 written in pure CR
 
 <img src="assets/preview.png" width="820" alt="Lyaris">
 
-Single `~146 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependencies
+Single `~148 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependencies
 
 </div>
 
 ## Size & RAM
 
-- **Binary:** `146.0 KB` single portable executable (5 core Win32 DLLs, zero CRT)
+- **Binary:** `148.0 KB` single portable executable (5 core Win32 DLLs, zero CRT)
 - **Config:** `%LOCALAPPDATA%\Lyaris\config.ini` (editable in-app via **Configure**)
 
 | Setup | Idle RAM | Background Processes |
@@ -54,6 +54,7 @@ Open **Configure** directly inside Lyaris.
 | `Position Y` | `-56` | `-100` – `100` |
 | `Font` | `Bahnschrift` | 8 presets (or any installed font in `config.ini`) |
 | `Placeholder` | *(blank)* | Custom text |
+| `Web Search URL` | `https://www.google.com/search?q=` | Custom URL |
 | `Index User Folders` | `On` | `On`, `Off` |
 | `Max Files` | `60000` | `1000` – `2000000` |
 | `Open` | `Alt+Space` | `Win`, `LWin`, `RWin`, or key combo |
@@ -68,7 +69,7 @@ Open **Configure** directly inside Lyaris.
 | `Back` | `Ctrl+B` | Key combo or `None` |
 | `Reset Default` | `Ctrl+D` | Key combo or `None` |
 | `Extra Folders` | `0` | Folder picker list |
-| `Custom Commands` | `40` | `Name \| aliases = command` (`@` hides console) |
+| `Custom Commands` | `41` | `Name \| aliases = command` (`@` hides console) |
 | `Hidden Items` | `0` | File picker list |
 
 > **`Disable Windows Start`:** Disables `WSearch`, sets registry policies to prevent `StartMenuExperienceHost.exe` and `SearchHost.exe` from launching, and injects `lyaris_tb.dll` into `explorer.exe` to hide the Start button.
