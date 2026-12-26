@@ -105,9 +105,10 @@ typedef struct {
     IObjectWithSite site;
     IVisualTreeServiceCallback2 cb;
     volatile LONG ref;
+    SRWLOCK lock;
     IVisualTreeService *vts;
     bool want_hide;
-    int applied;
+    volatile LONG applied;
 } LyarisTap;
 
 static inline LyarisTap *tap_from_site(IObjectWithSite *p) {
@@ -150,12 +151,18 @@ static HRESULT tap_qi_impl(LyarisTap *self, REFIID riid, void **ppv) {
 }
 
 static void tap_apply_visibility(LyarisTap *self, InstanceHandle handle, bool hide) {
+    AcquireSRWLockShared(&self->lock);
     IVisualTreeService *vts = self->vts;
+    if (vts) vts->lpVtbl->AddRef(vts);
+    ReleaseSRWLockShared(&self->lock);
     if (!vts) return;
     unsigned int sc = 0, pc = 0;
     PropertyChainSource *srcs = NULL;
     PropertyChainValue *props = NULL;
-    if (FAILED(vts->lpVtbl->GetPropertyValuesChain(vts, handle, &sc, &srcs, &pc, &props))) return;
+    if (FAILED(vts->lpVtbl->GetPropertyValuesChain(vts, handle, &sc, &srcs, &pc, &props))) {
+        vts->lpVtbl->Release(vts);
+        return;
+    }
 
     unsigned int vis_idx = 0;
     bool has_vis = false;
@@ -175,18 +182,22 @@ static void tap_apply_visibility(LyarisTap *self, InstanceHandle handle, bool hi
     }
     free_chain(sc, srcs, pc, props);
 
-    if (!has_vis || (saw_auto_id && !is_start_btn)) return;
+    if (!has_vis || (saw_auto_id && !is_start_btn)) {
+        vts->lpVtbl->Release(vts);
+        return;
+    }
 
     BSTR ty = SysAllocString(L"Windows.UI.Xaml.Visibility");
     BSTR val = SysAllocString(hide ? L"Collapsed" : L"Visible");
     InstanceHandle val_handle = 0;
     if (ty && val && SUCCEEDED(vts->lpVtbl->CreateInstance(vts, ty, val, &val_handle)) && val_handle) {
         if (SUCCEEDED(vts->lpVtbl->SetProperty(vts, handle, val_handle, vis_idx))) {
-            self->applied++;
+            InterlockedIncrement(&self->applied);
         }
     }
     if (ty) SysFreeString(ty);
     if (val) SysFreeString(val);
+    vts->lpVtbl->Release(vts);
 }
 
 static HRESULT STDMETHODCALLTYPE tap_site_qi(IObjectWithSite *This, REFIID riid, void **ppv) {
@@ -204,10 +215,11 @@ static ULONG STDMETHODCALLTYPE tap_site_release(IObjectWithSite *This) {
 static HRESULT STDMETHODCALLTYPE tap_set_site(IObjectWithSite *This, IUnknown *pUnkSite) {
     LyarisTap *self = tap_from_site(This);
     if (!pUnkSite) {
-        if (self->vts) {
-            self->vts->lpVtbl->Release(self->vts);
-            self->vts = NULL;
-        }
+        AcquireSRWLockExclusive(&self->lock);
+        IVisualTreeService *old = self->vts;
+        self->vts = NULL;
+        ReleaseSRWLockExclusive(&self->lock);
+        if (old) old->lpVtbl->Release(old);
         return S_OK;
     }
 
@@ -221,33 +233,51 @@ static HRESULT STDMETHODCALLTYPE tap_set_site(IObjectWithSite *This, IUnknown *p
         diag->lpVtbl->Release(diag);
     }
 
-    if (SUCCEEDED(pUnkSite->lpVtbl->QueryInterface(pUnkSite, &kIID_IVisualTreeService, (void **)&self->vts)) && self->vts) {
-        if (SUCCEEDED(self->vts->lpVtbl->AdviseVisualTreeChange(self->vts, (IVisualTreeServiceCallback *)&self->cb))) {
-            int want_mons = GetSystemMetrics(SM_CMONITORS);
+    IVisualTreeService *vts = NULL;
+    if (SUCCEEDED(pUnkSite->lpVtbl->QueryInterface(pUnkSite, &kIID_IVisualTreeService, (void **)&vts)) && vts) {
+        AcquireSRWLockExclusive(&self->lock);
+        IVisualTreeService *prev = self->vts;
+        self->vts = vts;
+        ReleaseSRWLockExclusive(&self->lock);
+        if (prev) prev->lpVtbl->Release(prev);
+
+        if (SUCCEEDED(vts->lpVtbl->AdviseVisualTreeChange(vts, (IVisualTreeServiceCallback *)&self->cb))) {
+            LONG want_mons = (LONG)GetSystemMetrics(SM_CMONITORS);
             if (want_mons < 1) want_mons = 1;
             DWORD start = GetTickCount();
             DWORD applied_at = 0;
-            int last_applied = 0;
+            LONG last_applied = 0;
+            bool got_quit = false;
             while (GetTickCount() - start < 1500) {
                 MSG msg;
                 while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+                    if (msg.message == WM_QUIT) {
+                        PostQuitMessage((int)msg.wParam);
+                        got_quit = true;
+                        break;
+                    }
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                if (self->applied != last_applied) {
-                    last_applied = self->applied;
+                if (got_quit) break;
+                LONG cur_applied = InterlockedCompareExchange(&self->applied, 0, 0);
+                if (cur_applied != last_applied) {
+                    last_applied = cur_applied;
                     applied_at = GetTickCount();
                 }
-                if (self->applied > 0) {
-                    DWORD wait_ms = (self->applied >= want_mons) ? 40u : 250u;
+                if (cur_applied > 0) {
+                    DWORD wait_ms = (cur_applied >= want_mons) ? 40u : 250u;
                     if (GetTickCount() - applied_at >= wait_ms) break;
                 }
                 MsgWaitForMultipleObjects(0, NULL, FALSE, 15, QS_ALLINPUT);
             }
-            self->vts->lpVtbl->UnadviseVisualTreeChange(self->vts, (IVisualTreeServiceCallback *)&self->cb);
+            vts->lpVtbl->UnadviseVisualTreeChange(vts, (IVisualTreeServiceCallback *)&self->cb);
         }
-        self->vts->lpVtbl->Release(self->vts);
+        AcquireSRWLockExclusive(&self->lock);
+        IVisualTreeService *old = self->vts;
         self->vts = NULL;
+        ReleaseSRWLockExclusive(&self->lock);
+        if (old) old->lpVtbl->Release(old);
     }
     HeapCompact(GetProcessHeap(), 0);
     return E_ABORT;
@@ -306,6 +336,7 @@ static IVisualTreeServiceCallback2Vtbl kTapCbVtbl = {
 static LyarisTap *tap_create(void) {
     LyarisTap *t = (LyarisTap *)alloc_zero(sizeof(LyarisTap));
     if (!t) return NULL;
+    InitializeSRWLock(&t->lock);
     t->site.lpVtbl = &kTapSiteVtbl;
     t->cb.lpVtbl = &kTapCbVtbl;
     t->ref = 1;

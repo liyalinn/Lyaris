@@ -151,10 +151,15 @@ bool detect_url(const char *raw, ByteBuf *out) {
     if (colon) {
         const char *port = colon + 1;
         if (!*port) return false;
+        uint32_t pv = 0;
         for (const char *p = port; *p; p++) {
             if (*p < '0' || *p > '9') return false;
+            pv = pv * 10u + (uint32_t)(*p - '0');
+            if (pv > 65535u) return false;
         }
+        if (pv == 0u) return false;
         hlen = (size_t)(colon - hp);
+        if (hlen == 0) return false;
         port_ok = true;
     }
 
@@ -191,7 +196,7 @@ bool detect_url(const char *raw, ByteBuf *out) {
         }
     }
 
-    if (host[0] == '.' || host[hlen - 1] == '.') return false;
+    if (hlen == 0 || host[0] == '.' || host[hlen - 1] == '.') return false;
     const char *last_dot = NULL;
     for (size_t i = 0; i < hlen; i++) {
         char c = host[i];
@@ -239,6 +244,11 @@ bool detect_url(const char *raw, ByteBuf *out) {
     return true;
 }
 
+static bool is_env_name_char(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '(' || c == ')' || c == '.' || c == '-';
+}
+
 bool detect_run(const char *raw, ByteBuf *out) {
     size_t slen = 0;
     const char *s = trim_ascii_slice(raw, strlen(raw), &slen);
@@ -252,18 +262,36 @@ bool detect_run(const char *raw, ByteBuf *out) {
         bb_push_bytes(out, r, rlen);
         return true;
     }
-    const char *p1 = (const char *)memchr(s, '%', slen);
-    if (p1) {
-        size_t rem = (size_t)(s + slen - (p1 + 1));
-        const char *p2 = (const char *)memchr(p1 + 1, '%', rem);
-        if (p2 && p2 > p1 + 1) {
-            bb_push_bytes(out, s, slen);
-            return true;
+    if (str_starts_ci(s, slen, "http://") || str_starts_ci(s, slen, "https://")) {
+        return false;
+    }
+
+    const char *tok = s;
+    size_t tlen = slen;
+    bool quoted = false;
+    if (s[0] == '"') {
+        quoted = true;
+        const char *q = (const char *)memchr(s + 1, '"', slen - 1);
+        tok = s + 1;
+        tlen = q ? (size_t)(q - (s + 1)) : (slen - 1);
+    }
+
+    if (tlen >= 3 && tok[0] == '%') {
+        const char *p2 = (const char *)memchr(tok + 1, '%', tlen - 1);
+        if (p2 && p2 > tok + 1) {
+            bool ok = true;
+            for (const char *p = tok + 1; p < p2; p++) {
+                if (!is_env_name_char(*p)) { ok = false; break; }
+            }
+            if (ok) {
+                bb_push_bytes(out, s, slen);
+                return true;
+            }
         }
     }
-    if ((slen >= 2 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) &&
-         s[1] == ':' && (slen == 2 || s[2] == '\\' || s[2] == '/')) ||
-        (slen >= 2 && s[0] == '\\' && s[1] == '\\')) {
+    if ((tlen >= 2 && ((tok[0] >= 'a' && tok[0] <= 'z') || (tok[0] >= 'A' && tok[0] <= 'Z')) &&
+         tok[1] == ':' && (tlen == 2 || tok[2] == '\\' || tok[2] == '/')) ||
+        (tlen >= 2 && tok[0] == '\\' && tok[1] == '\\')) {
         bb_push_bytes(out, s, slen);
         return true;
     }
@@ -272,15 +300,18 @@ bool detect_run(const char *raw, ByteBuf *out) {
         bb_push_bytes(out, s, slen);
         return true;
     }
-    size_t flen = slen;
-    for (size_t i = 0; i < slen; i++) {
-        uint8_t b = (uint8_t)s[i];
-        if (b == ' ' || b == '\t' || b == '\r' || b == '\n') { flen = i; break; }
+    const char *ep = quoted ? tok : s;
+    size_t flen = quoted ? tlen : slen;
+    if (!quoted) {
+        for (size_t i = 0; i < slen; i++) {
+            uint8_t b = (uint8_t)s[i];
+            if (b == ' ' || b == '\t' || b == '\r' || b == '\n') { flen = i; break; }
+        }
     }
     static const char *const kRunExts[] = { ".exe",".msc",".cpl",".bat",".cmd",".ps1",".vbs",".reg",".msi" };
     for (size_t i = 0; i < sizeof(kRunExts) / sizeof(kRunExts[0]); i++) {
         size_t el = strlen(kRunExts[i]);
-        if (flen > el && str_ends_ci(s, flen, kRunExts[i])) {
+        if (flen > el && str_ends_ci(ep, flen, kRunExts[i])) {
             bb_push_bytes(out, s, slen);
             return true;
         }
@@ -749,6 +780,8 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
     }
 
     size_t q_chars = utf8_cp_count(q8, q8_len);
+    bool has_space = memchr(q8, ' ', q8_len) != NULL;
+    int32_t cmd_min = has_space ? 4000 : 6000;
 
     ResultList cmds = {0};
     if (q_chars >= 2) {
@@ -761,7 +794,7 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
                 int32_t s = fz_score_query(q8, (int32_t)q8_len, (const uint8_t *)c->aliases[j], (int32_t)strlen(c->aliases[j]), 0);
                 if (s > best) best = s;
             }
-            if (best >= 6000) {
+            if (best >= cmd_min) {
                 WBuf tw = {0}, gw = {0};
                 utf8_to_wbuf(c->title, strlen(c->title), &tw);
                 utf8_to_wbuf(c->target, strlen(c->target), &gw);
@@ -804,7 +837,8 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
         FileHit hits[TOP_K];
         size_t nh = scan_files(cx->files, cx->history, now, q8, q8_len, qmask, min_s, today, hits);
         size_t flim = file_cap + 1;
-        for (size_t i = 0; i < nh && files.len < flim; i++) {
+        size_t non_fav = 0;
+        for (size_t i = 0; i < nh; i++) {
             size_t idx = hits[i].idx;
             bool dir = (cx->files->entries[idx].meta & DIR_BIT) != 0;
             ItemKind kind = dir ? KIND_FOLDER : KIND_FILE;
@@ -812,6 +846,8 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
             fi_full_path(cx->files, idx, &target);
             if (config_is_hidden_w(cx->cfg, target.data, target.len)) { wb_free(&target); continue; }
             int fr = favorites_rank(cx->favorites, kind_to_fav(kind), target.data, target.len);
+            if (fr < 0 && non_fav >= flim) { wb_free(&target); continue; }
+            if (fr < 0) non_fav++;
             WBuf title = {0};
             uint16_t nl = 0;
             const uint8_t *nm = fi_name(cx->files, idx, &nl);
@@ -824,6 +860,73 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
             rl_push(&files, make_item_w(kind, title.data, title.len, target.data, target.len, ic, gl, fr, hits[i].score));
             wb_free(&title);
             wb_free(&target);
+        }
+        if (cx->favorites && cx->favorites->n_items > 0) {
+            const Favorites *favs = cx->favorites;
+            for (size_t rank = 0; rank < favs->n_items; rank++) {
+                const FavRec *e = &favs->items[rank];
+                if (e->kind != FAV_FILE && e->kind != FAV_FOLDER) continue;
+                const uint8_t *raw = favs->pool.data + e->off;
+                WBuf target16 = {0};
+                wtf8_decode(raw, e->len, &target16);
+                if (config_is_hidden_w(cx->cfg, target16.data, target16.len)) {
+                    wb_free(&target16);
+                    continue;
+                }
+                bool seen = false;
+                for (size_t j = 0; j < files.len; j++) {
+                    if (w_ieq(files.items[j].target, files.items[j].target_len, target16.data, target16.len)) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (seen) { wb_free(&target16); continue; }
+                const uint8_t *nb = raw;
+                size_t nbl = e->len;
+                for (size_t p = e->len; p > 0; p--) {
+                    if (raw[p - 1] == '\\' || raw[p - 1] == '/') { nb = raw + p; nbl = e->len - p; break; }
+                }
+                int32_t sc = fz_score_query(q8, (int32_t)q8_len, nb, (int32_t)nbl, 0);
+                if (sc < min_s && has_space && nb > raw) {
+                    uint8_t comb[255];
+                    size_t cl = append_seg(comb, 0, sizeof(comb), nb, nbl);
+                    size_t pe = (size_t)(nb - raw);
+                    while (pe > 0 && (raw[pe - 1] == '\\' || raw[pe - 1] == '/')) pe--;
+                    for (int lvl = 0; lvl < 2 && pe > 0; lvl++) {
+                        size_t ps = pe;
+                        while (ps > 0 && raw[ps - 1] != '\\' && raw[ps - 1] != '/') ps--;
+                        cl = append_seg(comb, cl, sizeof(comb), raw + ps, pe - ps);
+                        pe = ps;
+                        while (pe > 0 && (raw[pe - 1] == '\\' || raw[pe - 1] == '/')) pe--;
+                    }
+                    int32_t ps_sc = fz_score_query(q8, (int32_t)q8_len, comb, (int32_t)cl, 0);
+                    if (ps_sc > sc) sc = ps_sc > 150 ? ps_sc - 150 : 0;
+                }
+                if (sc >= min_s) {
+                    bool dir = (e->kind == FAV_FOLDER);
+                    WBuf tw = {0};
+                    wtf8_decode(nb, nbl, &tw);
+                    if (tw.len == 0) wb_push_slice(&tw, target16.data, target16.len);
+                    const uint8_t *ext = NULL;
+                    size_t elen = 0;
+                    if (!dir) {
+                        for (size_t p = nbl; p > 0; p--) {
+                            if (nb[p - 1] == '.') {
+                                if (p > 1 && nbl - (p - 1) <= 16) { ext = nb + p; elen = nbl - p; }
+                                break;
+                            }
+                        }
+                    }
+                    uint32_t ic = NO_ICON;
+                    uint16_t gl = GLYPH_FILE;
+                    set_file_icon(cx->apps, dir, ext, elen, &ic, &gl);
+                    int32_t fscore = sc + history_boost(cx->history, target16.data, target16.len, now);
+                    rl_push(&files, make_item_w(dir ? KIND_FOLDER : KIND_FILE, tw.data, tw.len,
+                                                target16.data, target16.len, ic, gl, (int)rank, fscore));
+                    wb_free(&tw);
+                }
+                wb_free(&target16);
+            }
         }
         if (files.len > 1) qsort(files.items, files.len, sizeof(ResultItem), cmp_item_score_desc);
     }
@@ -852,10 +955,11 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
     ResultList fav_hits = {0}, r_apps = {0}, r_cmds = {0}, r_files = {0};
     ResultList *srcs[3] = { &apps, &cmds, &files };
     ResultList *rests[3] = { &r_apps, &r_cmds, &r_files };
+    int32_t fav_min = has_space ? 4000 : 6000;
     for (int s = 0; s < 3; s++) {
         for (size_t i = 0; i < srcs[s]->len; i++) {
             ResultItem it = srcs[s]->items[i];
-            if (it.favorited && it.score >= 6000) rl_push(&fav_hits, it);
+            if (it.favorited && it.score >= fav_min) rl_push(&fav_hits, it);
             else rl_push(rests[s], it);
         }
         free(srcs[s]->items);

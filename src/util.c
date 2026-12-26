@@ -229,13 +229,18 @@ int32_t parse_i32_w(const wchar_t *s) {
     bool neg = false;
     if (*s == L'-') { neg = true; s++; }
     else if (*s == L'+') { s++; }
-    int64_t v = 0;
+    uint64_t limit = neg ? ((uint64_t)INT32_MAX + 1ULL) : (uint64_t)INT32_MAX;
+    uint64_t v = 0;
     while (*s >= L'0' && *s <= L'9') {
-        v = v * 10 + (*s - L'0');
-        if (v > 0x7FFFFFFFLL) break;
+        uint64_t d = (uint64_t)(*s - L'0');
+        if (v > (limit - d) / 10ULL) {
+            return neg ? INT32_MIN : INT32_MAX;
+        }
+        v = v * 10ULL + d;
         s++;
     }
-    return (int32_t)(neg ? -v : v);
+    if (neg) return v == (uint64_t)INT32_MAX + 1ULL ? INT32_MIN : -(int32_t)v;
+    return (int32_t)v;
 }
 
 void wtf8_push(ByteBuf *out, const uint16_t *w, size_t wlen) {
@@ -277,22 +282,25 @@ void wtf8_decode(const uint8_t *b, size_t blen, WBuf *out) {
     size_t i = 0;
     while (i < blen) {
         uint32_t c = b[i];
-        uint32_t cp;
-        size_t n;
+        uint32_t cp = 0xFFFDu;
+        size_t n = 1;
         if (c < 0x80u) {
-            cp = c; n = 1;
-        } else if (c >= 0xF0u && i + 3 < blen) {
-            cp = ((c & 7u) << 18) | (((uint32_t)b[i + 1] & 0x3Fu) << 12) |
-                 (((uint32_t)b[i + 2] & 0x3Fu) << 6) | ((uint32_t)b[i + 3] & 0x3Fu);
-            n = 4;
-        } else if (c >= 0xE0u && i + 2 < blen) {
-            cp = ((c & 0xFu) << 12) | (((uint32_t)b[i + 1] & 0x3Fu) << 6) | ((uint32_t)b[i + 2] & 0x3Fu);
-            n = 3;
-        } else if (c >= 0xC0u && i + 1 < blen) {
+            cp = c;
+            n = 1;
+        } else if (c >= 0xC2u && c <= 0xDFu && i + 1 < blen && (b[i + 1] & 0xC0u) == 0x80u) {
             cp = ((c & 0x1Fu) << 6) | ((uint32_t)b[i + 1] & 0x3Fu);
             n = 2;
-        } else {
-            cp = 0xFFFDu; n = 1;
+        } else if (c >= 0xE0u && c <= 0xEFu && i + 2 < blen &&
+                   (b[i + 1] & 0xC0u) == 0x80u && (b[i + 2] & 0xC0u) == 0x80u) {
+            uint32_t cand = ((c & 0xFu) << 12) | (((uint32_t)b[i + 1] & 0x3Fu) << 6) |
+                            ((uint32_t)b[i + 2] & 0x3Fu);
+            if (cand >= 0x800u) { cp = cand; n = 3; }
+        } else if (c >= 0xF0u && c <= 0xF4u && i + 3 < blen &&
+                   (b[i + 1] & 0xC0u) == 0x80u && (b[i + 2] & 0xC0u) == 0x80u &&
+                   (b[i + 3] & 0xC0u) == 0x80u) {
+            uint32_t cand = ((c & 7u) << 18) | (((uint32_t)b[i + 1] & 0x3Fu) << 12) |
+                            (((uint32_t)b[i + 2] & 0x3Fu) << 6) | ((uint32_t)b[i + 3] & 0x3Fu);
+            if (cand >= 0x10000u && cand <= 0x10FFFFu) { cp = cand; n = 4; }
         }
         i += n;
         if (cp >= 0x10000u) {
@@ -357,11 +365,14 @@ bool reg_string(HKEY root, const wchar_t *key, const wchar_t *val, WBuf *out) {
 
 static bool env_lyaris_dir(const wchar_t *var, WBuf *out) {
     wchar_t buf[MAX_PATH * 2];
-    DWORD n = GetEnvironmentVariableW(var, buf, (DWORD)(sizeof(buf) / sizeof(buf[0])));
-    if (n == 0 || n >= sizeof(buf) / sizeof(buf[0])) {
-        n = GetTempPathW((DWORD)(sizeof(buf) / sizeof(buf[0])), buf);
+    DWORD cap = (DWORD)(sizeof(buf) / sizeof(buf[0]));
+    DWORD n = GetEnvironmentVariableW(var, buf, cap);
+    if (n == 0 || n >= cap) {
+        n = GetTempPathW(cap, buf);
+        if (n == 0 || n >= cap) return false;
     }
     while (n > 0 && buf[n - 1] == L'\\') n--;
+    if (n == 0) return false;
     if (!wb_push_slice(out, (const uint16_t *)buf, n)) return false;
     if (!wb_push_wstr(out, L"\\Lyaris")) return false;
     CreateDirectoryW((const wchar_t *)out->data, NULL);
@@ -388,17 +399,23 @@ bool read_file_all(const wchar_t *path, ByteBuf *out) {
     }
     size_t len = (size_t)sz.QuadPart;
     if (!bb_reserve(out, len)) { CloseHandle(f); return false; }
+    size_t start_len = out->len;
     size_t got = 0;
     while (got < len) {
         DWORD chunk = (DWORD)((len - got) > 0x40000000u ? 0x40000000u : (len - got));
         DWORD rd = 0;
-        if (!ReadFile(f, out->data + out->len + got, chunk, &rd, NULL) || rd == 0) break;
+        if (!ReadFile(f, out->data + start_len + got, chunk, &rd, NULL) || rd == 0) break;
         got += rd;
     }
     CloseHandle(f);
-    out->len += got;
+    if (got != len) {
+        out->len = start_len;
+        if (out->data) out->data[start_len] = 0;
+        return false;
+    }
+    out->len = start_len + got;
     out->data[out->len] = 0;
-    return got == len;
+    return true;
 }
 
 bool write_file_direct(const wchar_t *path, const void *data, size_t len) {
@@ -420,7 +437,13 @@ bool write_file_direct(const wchar_t *path, const void *data, size_t len) {
 
 bool write_file_atomic(const wchar_t *path, const void *data, size_t len) {
     WBuf tmp = {0};
-    if (!wb_push_wstr(&tmp, path) || !wb_push_wstr(&tmp, L".tmp")) { wb_free(&tmp); return false; }
+    wchar_t pid_buf[24];
+    fmt_u64_w(pid_buf, (uint64_t)GetCurrentProcessId(), 1);
+    if (!wb_push_wstr(&tmp, path) || !wb_push_char(&tmp, L'.') ||
+        !wb_push_wstr(&tmp, pid_buf) || !wb_push_wstr(&tmp, L".tmp")) {
+        wb_free(&tmp);
+        return false;
+    }
     bool ok = write_file_direct((const wchar_t *)tmp.data, data, len);
     if (ok) {
         ok = MoveFileExW((const wchar_t *)tmp.data, path, MOVEFILE_REPLACE_EXISTING) != 0;
@@ -643,8 +666,20 @@ HANDLE spawn_unelevated(const wchar_t *exe, const wchar_t *const *args, size_t n
     return proc;
 }
 
-bool run_quiet(const wchar_t *prog, const wchar_t *const *args, size_t nargs) {
-    HANDLE h = spawn_process(NULL, prog, args, nargs, CREATE_NO_WINDOW);
+bool sys_tool_path(const wchar_t *tool, WBuf *out) {
+    wchar_t dir[MAX_PATH * 2];
+    UINT cap = (UINT)(sizeof(dir) / sizeof(dir[0]));
+    UINT n = GetSystemDirectoryW(dir, cap);
+    if (n == 0 || n >= cap) return false;
+    while (n > 0 && dir[n - 1] == L'\\') n--;
+    if (n == 0) return false;
+    return wb_push_slice(out, (const uint16_t *)dir, n) &&
+           wb_push_char(out, L'\\') &&
+           wb_push_wstr(out, tool);
+}
+
+static bool run_quiet_impl(const wchar_t *exe, const wchar_t *prog, const wchar_t *const *args, size_t nargs) {
+    HANDLE h = spawn_process(exe, prog, args, nargs, CREATE_NO_WINDOW);
     if (!h) return false;
     WaitForSingleObject(h, 15000);
     DWORD code = 1;
@@ -653,7 +688,20 @@ bool run_quiet(const wchar_t *prog, const wchar_t *const *args, size_t nargs) {
     return ok;
 }
 
-bool run_capture_stdout(const wchar_t *prog, const wchar_t *const *args, size_t nargs, DWORD *exit_code, ByteBuf *out) {
+bool run_quiet(const wchar_t *prog, const wchar_t *const *args, size_t nargs) {
+    return run_quiet_impl(NULL, prog, args, nargs);
+}
+
+bool run_sys_quiet(const wchar_t *tool, const wchar_t *const *args, size_t nargs) {
+    WBuf path = {0};
+    bool ok = sys_tool_path(tool, &path) &&
+              run_quiet_impl((const wchar_t *)path.data, (const wchar_t *)path.data, args, nargs);
+    wb_free(&path);
+    return ok;
+}
+
+static bool run_capture_stdout_impl(const wchar_t *exe, const wchar_t *prog, const wchar_t *const *args,
+                                    size_t nargs, DWORD *exit_code, ByteBuf *out) {
     WBuf cmd = {0};
     if (!build_cmdline(prog, args, nargs, &cmd)) { wb_free(&cmd); return false; }
 
@@ -674,7 +722,7 @@ bool run_capture_stdout(const wchar_t *prog, const wchar_t *const *args, size_t 
 
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
-    BOOL ok = CreateProcessW(NULL, (LPWSTR)cmd.data, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    BOOL ok = CreateProcessW(exe, (LPWSTR)cmd.data, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
     wb_free(&cmd);
     CloseHandle(h_write);
     if (!ok) {
@@ -695,4 +743,16 @@ bool run_capture_stdout(const wchar_t *prog, const wchar_t *const *args, size_t 
     CloseHandle(pi.hProcess);
     if (exit_code) *exit_code = code;
     return true;
+}
+
+bool run_capture_stdout(const wchar_t *prog, const wchar_t *const *args, size_t nargs, DWORD *exit_code, ByteBuf *out) {
+    return run_capture_stdout_impl(NULL, prog, args, nargs, exit_code, out);
+}
+
+bool run_sys_capture_stdout(const wchar_t *tool, const wchar_t *const *args, size_t nargs, DWORD *exit_code, ByteBuf *out) {
+    WBuf path = {0};
+    bool ok = sys_tool_path(tool, &path) &&
+              run_capture_stdout_impl((const wchar_t *)path.data, (const wchar_t *)path.data, args, nargs, exit_code, out);
+    wb_free(&path);
+    return ok;
 }

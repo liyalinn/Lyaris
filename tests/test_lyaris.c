@@ -784,6 +784,171 @@ static void test_favorites_ranking_and_sleep_default(void) {
     config_free(&cfg);
 }
 
+static void test_audit_regressions(void) {
+    ByteBuf b = {0};
+    CHECK(!detect_url(":80", &b));
+    CHECK(!detect_url(":3000/test", &b));
+    CHECK(!detect_url("localhost:0", &b));
+    CHECK(!detect_url("127.0.0.1:999999999", &b));
+    CHECK(!detect_url("example.com:65536", &b));
+    b.len = 0;
+    CHECK(detect_url("localhost:65535", &b));
+    CHECK(strcmp((const char *)b.data, "http://localhost:65535") == 0);
+    b.len = 0;
+    CHECK(detect_url("https://en.wikipedia.org/wiki/C%2B%2B", &b));
+    CHECK(strcmp((const char *)b.data, "https://en.wikipedia.org/wiki/C%2B%2B") == 0);
+
+    b.len = 0;
+    CHECK(!detect_run("https://en.wikipedia.org/wiki/C%2B%2B", &b));
+    CHECK(!detect_run("50% off 20%", &b));
+    b.len = 0;
+    CHECK(detect_run("\"%APPDATA%\\Lyaris\"", &b));
+    b.len = 0;
+    CHECK(detect_run("\"C:\\Program Files\\App\\app.exe\" --flag", &b));
+    bb_free(&b);
+
+    uint32_t m = 0, vk = 0;
+    char lbl[128], raw[64];
+    CHECK(!parse_hotkey("ctrl+lwin", &m, &vk, lbl, sizeof(lbl)));
+    CHECK(!parse_hotkey("alt+rwin", &m, &vk, lbl, sizeof(lbl)));
+    CHECK(!parse_hotkey("win+lwin", &m, &vk, lbl, sizeof(lbl)));
+    CHECK(!parse_hotkey("ctrl+a+b", &m, &vk, lbl, sizeof(lbl)));
+    CHECK(!parse_hotkey("space+lwin", &m, &vk, lbl, sizeof(lbl)));
+    Keybind kb = {0};
+    CHECK(!parse_keybind("ctrl+a+b", &kb));
+
+    CHECK(format_keybind_raw(MOD_BIT_CTRL, VK_OEM_COMMA, raw, sizeof(raw)));
+    CHECK(strcmp(raw, "ctrl+comma") == 0);
+    Config cfg = {0};
+    config_init_default(&cfg);
+    CHECK(config_set_keybind(&cfg.hk_favorite_raw, &cfg.hk_favorite, "ctrl+,"));
+    CHECK(cfg.hk_favorite.count == 1 && cfg.hk_favorite.items[0].vk == VK_OEM_COMMA);
+    CHECK(strcmp(cfg.hk_favorite_raw, "ctrl+comma") == 0);
+    CHECK(config_set_keybind(&cfg.hk_favorite_raw, &cfg.hk_favorite, "ctrl+f, ctrl+,"));
+    CHECK(cfg.hk_favorite.count == 2 && cfg.hk_favorite.items[1].vk == VK_OEM_COMMA);
+    format_hk_display(cfg.hk_favorite_raw, lbl, sizeof(lbl));
+    CHECK(strcmp(lbl, "Ctrl+F, Ctrl+Comma") == 0);
+    CHECK(!config_add_keybind(&cfg.hk_favorite_raw, &cfg.hk_favorite, "none"));
+    CHECK(cfg.hk_favorite.count == 2);
+    CHECK(!config_add_quick_mods(&cfg, "none"));
+    CHECK(cfg.n_quick_mods == 1);
+
+    const char *bom_ini =
+        "\xEF\xBB\xBF[hotkeys]\n"
+        "open = ctrl + ; ; comment\n"
+        "favorite = ctrl+f, ctrl+comma\n"
+        "[appearance]\n"
+        "opacity = 50%\n";
+    config_parse(&cfg, bom_ini, strlen(bom_ini));
+    CHECK(cfg.n_open_hks == 1 && cfg.open_hks[0].mods == HK_MOD_CTRL && cfg.open_hks[0].vk == VK_OEM_1);
+    CHECK(cfg.hk_favorite.count == 2 && cfg.hk_favorite.items[1].vk == VK_OEM_COMMA);
+    CHECK(cfg.opacity == 50);
+
+    CHECK(config_add_hidden_line(&cfg, "\"C:\\Program Files\\My App\\foo.exe\""));
+    CHECK(cfg.n_hidden == 1 && strcmp(cfg.hidden[0].title, "foo") == 0);
+    CHECK(config_add_hidden_line(&cfg, "\"C:\\Users\\John Doe\\Desktop\\Secret Plan.pdf\""));
+    CHECK(cfg.n_hidden == 2 && strcmp(cfg.hidden[1].title, "Secret Plan.pdf") == 0);
+
+    CHECK(config_add_hidden_line(&cfg, "One = C:\\Docs\\\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82.txt"));
+    CHECK(config_add_hidden_line(&cfg, "Two = C:\\Docs\\Other.txt"));
+    CHECK(!config_update_hidden_line(&cfg, 3, "Dup = C:\\Docs\\\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82.txt"));
+    CHECK(cfg.n_hidden == cfg.n_hidden_keys);
+
+    size_t nc0 = cfg.n_commands;
+    CHECK(config_add_command_line(&cfg, "\"C:\\Program Files\\App\\app.exe\" --mode=fast"));
+    CHECK(strcmp(cfg.commands[nc0].title, "app") == 0);
+    CHECK(strcmp(cfg.commands[nc0].target, "\"C:\\Program Files\\App\\app.exe\" --mode=fast") == 0);
+    CHECK(config_add_command_line(&cfg, "@powershell.exe -NoProfile -Command $x=1"));
+    CHECK(strcmp(cfg.commands[nc0 + 1].title, "powershell") == 0);
+    CHECK(strcmp(cfg.commands[nc0 + 1].target, "@powershell.exe -NoProfile -Command $x=1") == 0);
+    CHECK(config_add_command_line(&cfg, "ms-settings:privacy?a=1"));
+    CHECK(strcmp(cfg.commands[nc0 + 2].target, "ms-settings:privacy?a=1") == 0);
+
+    const uint16_t r1[] = L"C:\\\\\\\\";
+    CHECK(config_add_extra_root(&cfg, r1, wcslen((const wchar_t *)r1)));
+    CHECK(wcscmp(cfg.extra_roots[0], L"C:\\") == 0);
+    const uint16_t r2[] = L"D:/Notes///";
+    CHECK(config_add_extra_root(&cfg, r2, wcslen((const wchar_t *)r2)));
+    CHECK(wcscmp(cfg.extra_roots[1], L"D:\\Notes") == 0);
+
+    const uint8_t bad1[] = { 'c', 'a', 'f', 0xE9, '!', 'x' };
+    WBuf wb = {0};
+    wtf8_decode(bad1, sizeof(bad1), &wb);
+    CHECK(wb.len == 6 && wb.data[0] == 'c' && wb.data[3] == 0xFFFD && wb.data[4] == '!' && wb.data[5] == 'x');
+    wb.len = 0;
+    const uint8_t bad2[] = { 0xFF, 0xBF, 0xBF, 0xBF };
+    wtf8_decode(bad2, sizeof(bad2), &wb);
+    CHECK(wb.len == 4 && wb.data[0] == 0xFFFD && wb.data[1] == 0xFFFD && wb.data[2] == 0xFFFD && wb.data[3] == 0xFFFD);
+    wb_free(&wb);
+
+    CHECK(parse_i32_w(L"3000000000") == INT32_MAX);
+    CHECK(parse_i32_w(L"-3000000000") == INT32_MIN);
+
+    CHECK(score_s("theme ", "Theme", true) > 0);
+    CHECK(score_s(" theme ", "Theme", true) > 0);
+    CHECK(score_s("bar", "Caf\xC3\xA9""Bar", false) >= 7001);
+
+    char q65[200], h65[200];
+    size_t qp = 0, hp = 0;
+    for (int i = 0; i < 64; i++) {
+        q65[qp++] = (char)0xE4; q65[qp++] = (char)0xB8; q65[qp++] = (char)0xAD;
+        h65[hp++] = (char)0xE4; h65[hp++] = (char)0xB8; h65[hp++] = (char)0xAD;
+    }
+    q65[qp++] = 'X'; q65[qp] = 0;
+    h65[hp++] = 'Y'; h65[hp] = 0;
+    CHECK(score_s(q65, h65, true) == 0);
+
+    config_free(&cfg);
+    config_init_default(&cfg);
+    History hist = {0};
+    Favorites favs = {0};
+    SearchCtx cx = { NULL, NULL, &hist, &favs, &cfg, 0 };
+    ResultList rl = {0};
+
+    const wchar_t *mw_q[] = { L"settings display", L"empty bin", L"win update", L"env var", L"edit plan" };
+    const wchar_t *mw_exp[] = { L"Display Settings", L"Empty Recycle Bin", L"Windows Update",
+                                L"Environment Variables", L"Edit Power Plan" };
+    for (size_t i = 0; i < 5; i++) {
+        search_run((const uint16_t *)mw_q[i], wcslen(mw_q[i]), &cx, &rl);
+        CHECK(rl.len >= 1 && wcscmp((const wchar_t *)rl.items[0].title, mw_exp[i]) == 0);
+    }
+
+    search_run((const uint16_t *)L"https://en.wikipedia.org/wiki/C%2B%2B", 37, &cx, &rl);
+    CHECK(rl.len >= 1 && rl.items[0].kind == KIND_URL);
+
+    FileIndex fi = {0};
+    wchar_t *roots[1] = { (wchar_t *)L"C:\\Docs" };
+    size_t rlens[1] = { 7 };
+    fi.roots = roots;
+    fi.root_lens = rlens;
+    fi.n_roots = 1;
+    FileEntry ents[40];
+    for (int i = 0; i < 40; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "report_%02d.txt", i);
+        uint32_t off = (uint32_t)fi.names.len;
+        bb_push_str(&fi.names, nm);
+        uint16_t meta = (uint16_t)(today_days() > (uint16_t)i ? today_days() - (uint16_t)i : 0);
+        ents[i] = (FileEntry){ off, 0x80000000u, (uint16_t)strlen(nm), meta,
+                               fi_char_mask((const uint8_t *)nm, strlen(nm)) };
+    }
+    fi.entries = ents;
+    fi.n_entries = 40;
+    const uint16_t fav_path[] = L"C:\\Docs\\report_38.txt";
+    CHECK(favorites_toggle(&favs, FAV_FILE, fav_path, wcslen((const wchar_t *)fav_path)));
+    SearchCtx fcx = { NULL, &fi, &hist, &favs, &cfg, 0 };
+    search_run((const uint16_t *)L"report", 6, &fcx, &rl);
+    CHECK(rl.len >= 1);
+    CHECK(wcscmp((const wchar_t *)rl.items[0].target, (const wchar_t *)fav_path) == 0);
+    CHECK(rl.items[0].favorited);
+
+    result_list_free(&rl);
+    bb_free(&fi.names);
+    favorites_free(&favs);
+    history_free(&hist);
+    config_free(&cfg);
+}
+
 int main(void) {
     printf("Running Lyaris pure-C unit tests...\n");
     RUN(test_match_tiers_ordered);
@@ -805,6 +970,7 @@ int main(void) {
     RUN(test_fmt_and_parse_numbers);
     RUN(test_in_ui_config_mutations_and_hotkeys);
     RUN(test_config_atomic_ini_roundtrip);
+    RUN(test_audit_regressions);
     printf("\nResults: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -26,6 +26,7 @@
 #define WM_APP_SETTINGS     (WM_APP + 8)
 #define WM_APP_STARTUP_DONE (WM_APP + 9)
 #define WM_APP_POLICY_DONE  (WM_APP + 10)
+#define WM_APP_CAP_KEY      (WM_APP + 11)
 
 #define LYARIS_CLASS L"LyarisSpotlight"
 
@@ -133,8 +134,11 @@ wchar_t **parse_argv_w(const wchar_t *cmdline, int *argc_out);
 void free_argv_w(wchar_t **argv, int argc);
 HANDLE spawn_process(const wchar_t *exe, const wchar_t *prog, const wchar_t *const *args, size_t nargs, DWORD flags);
 HANDLE spawn_unelevated(const wchar_t *exe, const wchar_t *const *args, size_t nargs, DWORD flags);
+bool sys_tool_path(const wchar_t *tool, WBuf *out);
 bool run_quiet(const wchar_t *prog, const wchar_t *const *args, size_t nargs);
+bool run_sys_quiet(const wchar_t *tool, const wchar_t *const *args, size_t nargs);
 bool run_capture_stdout(const wchar_t *prog, const wchar_t *const *args, size_t nargs, DWORD *exit_code, ByteBuf *out);
+bool run_sys_capture_stdout(const wchar_t *tool, const wchar_t *const *args, size_t nargs, DWORD *exit_code, ByteBuf *out);
 
 typedef enum { THEME_AUTO = 0, THEME_DARK = 1, THEME_LIGHT = 2 } ThemeMode;
 typedef enum { BACKDROP_GLASS = 0, BACKDROP_ACRYLIC = 1, BACKDROP_MICA = 2, BACKDROP_SOLID = 3 } BackdropMode;
@@ -488,6 +492,7 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
 void hotkey_tap_noop(void);
 void hotkey_uninstall(HWND hwnd);
 bool hotkey_install(HWND hwnd, const OpenHotkey *hks, size_t n);
+bool hotkey_begin_capture(HWND hwnd);
 
 bool ui_signal_running(UINT msg);
 void ui_run(int start_mode);

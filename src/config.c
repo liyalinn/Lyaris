@@ -23,6 +23,19 @@ void apply_user_search_policy(bool disable) {
     else reg_del_value(HKEY_CURRENT_USER, kCuSearch, L"DisableSearch");
 }
 
+static bool shell_policy_has_backup(void) {
+    static const wchar_t *const kLyKey = L"SOFTWARE\\Lyaris";
+    uint32_t v = 0;
+    if (reg_dword(HKEY_LOCAL_MACHINE, kLyKey, L"PrevWSearchStart", &v)) return true;
+    if (reg_dword(HKEY_CURRENT_USER, L"Software\\Lyaris", L"PrevWSearchStart", &v)) return true;
+    for (size_t i = 0; i < sizeof(kShellPolicies) / sizeof(kShellPolicies[0]); i++) {
+        wchar_t en[16] = L"PrevPol0E";
+        en[7] = (wchar_t)(L'0' + i);
+        if (reg_dword(HKEY_LOCAL_MACHINE, kLyKey, en, &v)) return true;
+    }
+    return false;
+}
+
 bool shell_policy_matches(bool disable) {
     uint32_t ws = 0;
     bool has_ws = reg_dword(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\WSearch", L"Start", &ws);
@@ -37,6 +50,7 @@ bool shell_policy_matches(bool disable) {
         }
         return true;
     } else {
+        if (shell_policy_has_backup()) return false;
         if (has_ws && ws == 4) return false;
         for (size_t i = 0; i < sizeof(kShellPolicies) / sizeof(kShellPolicies[0]); i++) {
             uint32_t v = 0;
@@ -49,6 +63,7 @@ bool shell_policy_matches(bool disable) {
 }
 
 bool shell_policy_any_set(void) {
+    if (shell_policy_has_backup()) return true;
     for (size_t i = 0; i < sizeof(kShellPolicies) / sizeof(kShellPolicies[0]); i++) {
         uint32_t v = 0;
         if (reg_dword(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name, &v)) {
@@ -88,23 +103,32 @@ int helper_shell_policy(int argc, wchar_t **argv) {
         const wchar_t *a1[] = { L"config", L"WSearch", L"start=", L"disabled" };
         const wchar_t *a2[] = { L"stop", L"WSearch" };
         const wchar_t *a3[] = { L"/F", L"/IM", L"StartMenuExperienceHost.exe", L"/IM", L"SearchHost.exe" };
-        run_quiet(L"sc.exe", a1, 4);
-        run_quiet(L"sc.exe", a2, 2);
-        run_quiet(L"taskkill.exe", a3, 5);
+        run_sys_quiet(L"sc.exe", a1, 4);
+        run_sys_quiet(L"sc.exe", a2, 2);
+        run_sys_quiet(L"taskkill.exe", a3, 5);
+        return shell_policy_matches(true) ? 0 : 1;
     } else {
+        bool ok = true;
         for (size_t i = 0; i < sizeof(kShellPolicies) / sizeof(kShellPolicies[0]); i++) {
             wchar_t en[16] = L"PrevPol0E", vn[16] = L"PrevPol0V";
             en[7] = (wchar_t)(L'0' + i);
             vn[7] = (wchar_t)(L'0' + i);
             uint32_t existed = 0, orig = 0;
+            bool step_ok;
             if (reg_dword(HKEY_LOCAL_MACHINE, kLyKey, en, &existed) && existed == 1u &&
                 reg_dword(HKEY_LOCAL_MACHINE, kLyKey, vn, &orig)) {
-                reg_set_dword(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name, orig);
+                step_ok = reg_set_dword(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name, orig);
             } else {
-                reg_del_value(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name);
+                uint32_t tmp = 0;
+                step_ok = reg_del_value(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name) ||
+                          !reg_dword(kShellPolicies[i].root, kShellPolicies[i].key, kShellPolicies[i].name, &tmp);
             }
-            reg_del_value(HKEY_LOCAL_MACHINE, kLyKey, en);
-            reg_del_value(HKEY_LOCAL_MACHINE, kLyKey, vn);
+            if (step_ok) {
+                reg_del_value(HKEY_LOCAL_MACHINE, kLyKey, en);
+                reg_del_value(HKEY_LOCAL_MACHINE, kLyKey, vn);
+            } else {
+                ok = false;
+            }
         }
         uint32_t prev_s = 2, prev_d = 1;
         if (reg_dword(HKEY_LOCAL_MACHINE, kLyKey, L"PrevWSearchStart", &prev_s)) {
@@ -114,21 +138,29 @@ int helper_shell_policy(int argc, wchar_t **argv) {
             prev_d = 0;
             reg_dword(HKEY_CURRENT_USER, L"Software\\Lyaris", L"PrevWSearchDelayed", &prev_d);
         }
-        if (prev_s != 4) {
+        bool ws_ok = true;
+        uint32_t cur_ws = 0;
+        if (prev_s != 4 && reg_dword(HKEY_LOCAL_MACHINE, kWsKey, L"Start", &cur_ws)) {
             const wchar_t *mode = prev_s == 3 ? L"demand" : (prev_d ? L"delayed-auto" : L"auto");
             const wchar_t *a1[] = { L"config", L"WSearch", L"start=", mode };
-            run_quiet(L"sc.exe", a1, 4);
-            if (prev_s == 2) {
+            ws_ok = run_sys_quiet(L"sc.exe", a1, 4);
+            if (ws_ok && prev_s == 2) {
                 const wchar_t *a2[] = { L"start", L"WSearch" };
-                run_quiet(L"sc.exe", a2, 2);
+                run_sys_quiet(L"sc.exe", a2, 2);
             }
         }
-        reg_del_value(HKEY_LOCAL_MACHINE, kLyKey, L"PrevWSearchStart");
-        reg_del_value(HKEY_LOCAL_MACHINE, kLyKey, L"PrevWSearchDelayed");
-        RegDeleteKeyW(HKEY_LOCAL_MACHINE, kLyKey);
-        RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Lyaris");
+        if (ws_ok) {
+            reg_del_value(HKEY_LOCAL_MACHINE, kLyKey, L"PrevWSearchStart");
+            reg_del_value(HKEY_LOCAL_MACHINE, kLyKey, L"PrevWSearchDelayed");
+        } else {
+            ok = false;
+        }
+        if (ok) {
+            RegDeleteKeyW(HKEY_LOCAL_MACHINE, kLyKey);
+            RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Lyaris");
+        }
+        return ok ? 0 : 1;
     }
-    return shell_policy_matches(disable) ? 0 : 1;
 }
 
 static bool is_none_token(const char *t) {
@@ -163,7 +195,8 @@ static const char kKeyTable[] =
     "\xBD" "-\0"         "\xBD" "minus\0"
     "\xBB" "=\0"         "\xBB" "equals\0"
     "\xDB" "[\0"         "\xDD" "]\0"        "\xDC" "\\\0"
-    "\xBA" ";\0"         "\xDE" "'\0"        "\xBC" ",\0"
+    "\xBA" ";\0"         "\xBA" "semicolon\0" "\xDE" "'\0"
+    "\xBC" "comma\0"     "\xBC" ",\0"
     "\xBE" ".\0"         "\xBF" "/\0";
 
 static bool parse_key_token(const char *low, uint16_t *vk_out) {
@@ -262,6 +295,18 @@ void format_mods_raw(uint8_t mods, char *buf, size_t cap) {
     if (mods & MOD_BIT_SHIFT) append_tok(buf, cap, &pos, "shift");
 }
 
+static const char *find_hk_sep(const char *p) {
+    for (size_t i = 0; p[i]; i++) {
+        if (p[i] == ',') {
+            size_t k = i;
+            while (k > 0 && (p[k - 1] == ' ' || p[k - 1] == '\t')) k--;
+            if (k > 0 && p[k - 1] == '+') continue;
+            return p + i;
+        }
+    }
+    return NULL;
+}
+
 static void format_hk_one_display(const char *raw, size_t rlen_all, char *buf, size_t cap) {
     if (cap == 0) return;
     buf[0] = 0;
@@ -280,6 +325,7 @@ static void format_hk_one_display(const char *raw, size_t rlen_all, char *buf, s
             else if (strcmp(nice, "pagedown") == 0) append_tok(buf, cap, &pos, "PageDown");
             else if (strcmp(nice, "lwin") == 0) append_tok(buf, cap, &pos, "LWin");
             else if (strcmp(nice, "rwin") == 0) append_tok(buf, cap, &pos, "RWin");
+            else if (strcmp(nice, ",") == 0) append_tok(buf, cap, &pos, "Comma");
             else {
                 if (nice[0] >= 'a' && nice[0] <= 'z') nice[0] = (char)(nice[0] - 32);
                 append_tok(buf, cap, &pos, nice);
@@ -297,7 +343,7 @@ void format_hk_display(const char *raw, char *buf, size_t cap) {
     size_t pos = 0;
     const char *p = raw;
     while (*p) {
-        const char *comma = strchr(p, ',');
+        const char *comma = find_hk_sep(p);
         size_t slen = comma ? (size_t)(comma - p) : strlen(p);
         size_t tlen = 0;
         const char *seg = trim_ascii_slice(p, slen, &tlen);
@@ -324,6 +370,7 @@ static bool is_fn_vk(uint32_t vk) {
 
 bool parse_hotkey(const char *s, uint32_t *mods_out, uint32_t *vk_out, char *label_buf, size_t label_cap) {
     uint32_t mods = 0, vk = 0;
+    bool has_vk = false, saw_win = false, solo_win = false;
     if (label_buf && label_cap > 0) label_buf[0] = 0;
 
     const char *p = s;
@@ -340,16 +387,34 @@ bool parse_hotkey(const char *s, uint32_t *mods_out, uint32_t *vk_out, char *lab
         if (strcmp(low, "alt") == 0) mods |= HK_MOD_ALT;
         else if (strcmp(low, "ctrl") == 0 || strcmp(low, "control") == 0) mods |= HK_MOD_CTRL;
         else if (strcmp(low, "shift") == 0) mods |= HK_MOD_SHIFT;
-        else if (strcmp(low, "win") == 0 || strcmp(low, "super") == 0 || strcmp(low, "meta") == 0) mods |= HK_MOD_WIN;
-        else if (strcmp(low, "lwin") == 0) { mods |= HK_MOD_WIN; vk = 0x5B; }
-        else if (strcmp(low, "rwin") == 0) { mods |= HK_MOD_WIN; vk = 0x5C; }
-        else if (parse_key_token(low, &kvk)) vk = kvk;
-        else return false;
+        else if (strcmp(low, "win") == 0 || strcmp(low, "super") == 0 || strcmp(low, "meta") == 0) {
+            mods |= HK_MOD_WIN;
+            saw_win = true;
+        } else if (strcmp(low, "lwin") == 0) {
+            if (has_vk || solo_win) return false;
+            mods |= HK_MOD_WIN;
+            vk = 0x5B;
+            has_vk = true;
+            solo_win = true;
+        } else if (strcmp(low, "rwin") == 0) {
+            if (has_vk || solo_win) return false;
+            mods |= HK_MOD_WIN;
+            vk = 0x5C;
+            has_vk = true;
+            solo_win = true;
+        } else if (parse_key_token(low, &kvk)) {
+            if (has_vk) return false;
+            vk = kvk;
+            has_vk = true;
+        } else {
+            return false;
+        }
 
         if (!plus) break;
         p = plus + 1;
     }
 
+    if (solo_win && (mods != HK_MOD_WIN || saw_win)) return false;
     if (vk == 0 && mods != HK_MOD_WIN) return false;
     if (vk != 0 && (mods & (HK_MOD_ALT | HK_MOD_CTRL | HK_MOD_WIN)) == 0 && !is_fn_vk(vk)) return false;
     *mods_out = mods;
@@ -369,7 +434,7 @@ bool parse_hotkey_list(const char *s, OpenHotkey *out, uint8_t *n_out, char *lab
     size_t lpos = 0;
     const char *p = s;
     while (p && *p) {
-        const char *comma = strchr(p, ',');
+        const char *comma = find_hk_sep(p);
         size_t slen = comma ? (size_t)(comma - p) : strlen(p);
         size_t tlen = 0;
         const char *seg = trim_ascii_slice(p, slen, &tlen);
@@ -480,6 +545,7 @@ bool parse_keybind(const char *s, Keybind *kb_out) {
 
     uint8_t mods = 0;
     uint16_t vk = 0;
+    bool has_vk = false;
     const char *p = full;
     while (*p) {
         const char *plus = strchr(p, '+');
@@ -492,7 +558,8 @@ bool parse_keybind(const char *s, Keybind *kb_out) {
         if (strcmp(low, "alt") == 0) mods |= MOD_BIT_ALT;
         else if (strcmp(low, "ctrl") == 0 || strcmp(low, "control") == 0) mods |= MOD_BIT_CTRL;
         else if (strcmp(low, "shift") == 0) mods |= MOD_BIT_SHIFT;
-        else if (!parse_key_token(low, &vk)) return false;
+        else if (!has_vk && parse_key_token(low, &vk)) has_vk = true;
+        else return false;
         if (!plus) break;
         p = plus + 1;
     }
@@ -514,7 +581,7 @@ bool parse_keybind_list(const char *s, KeybindList *kl_out) {
     }
     const char *p = s;
     while (p && *p) {
-        const char *comma = strchr(p, ',');
+        const char *comma = find_hk_sep(p);
         size_t slen = comma ? (size_t)(comma - p) : strlen(p);
         size_t tlen = 0;
         const char *seg = trim_ascii_slice(p, slen, &tlen);
@@ -611,28 +678,30 @@ static void config_push_cmd(Config *c, const char *title, size_t tlen,
     if (alias_csv && alen > 0) {
         size_t cap = 4;
         dst->aliases = (char **)malloc(cap * sizeof(char *));
-        const char *p = alias_csv, *end = alias_csv + alen;
-        while (p < end) {
-            const char *comma = (const char *)memchr(p, ',', (size_t)(end - p));
-            size_t rlen = comma ? (size_t)(comma - p) : (size_t)(end - p);
-            size_t flen = 0;
-            const char *tok = trim_ascii_slice(p, rlen, &flen);
-            if (flen > 0) {
-                if (dst->n_aliases == cap) {
-                    cap *= 2;
-                    char **na = (char **)realloc(dst->aliases, cap * sizeof(char *));
-                    if (na) dst->aliases = na;
-                }
-                if (dst->aliases) {
+        if (dst->aliases) {
+            const char *p = alias_csv, *end = alias_csv + alen;
+            while (p < end) {
+                const char *comma = (const char *)memchr(p, ',', (size_t)(end - p));
+                size_t rlen = comma ? (size_t)(comma - p) : (size_t)(end - p);
+                size_t flen = 0;
+                const char *tok = trim_ascii_slice(p, rlen, &flen);
+                if (flen > 0) {
+                    if (dst->n_aliases == cap) {
+                        size_t nc = cap * 2;
+                        char **na = (char **)realloc(dst->aliases, nc * sizeof(char *));
+                        if (!na) break;
+                        dst->aliases = na;
+                        cap = nc;
+                    }
                     char *s = xstrndup(tok, flen);
                     if (s) {
                         ascii_lower_copy(s, tok, flen);
                         dst->aliases[dst->n_aliases++] = s;
                     }
                 }
+                if (!comma) break;
+                p = comma + 1;
             }
-            if (!comma) break;
-            p = comma + 1;
         }
     }
     c->n_commands++;
@@ -826,6 +895,9 @@ static const char *strip_inline_comment(const char *v, size_t len, size_t *out_l
     if (tlen > 0 && t[0] == ';') { *out_len = 0; return t; }
     for (size_t i = 0; i + 1 < tlen; i++) {
         if ((t[i] == ' ' || t[i] == '\t') && t[i + 1] == ';') {
+            size_t k = i;
+            while (k > 0 && (t[k - 1] == ' ' || t[k - 1] == '\t')) k--;
+            if (k > 0 && t[k - 1] == '+') continue;
             return trim_ascii_slice(t, i, out_len);
         }
     }
@@ -841,6 +913,10 @@ static void replace_str(char **slot, const char *s, size_t len) {
 void config_parse(Config *c, const char *text, size_t len) {
     config_free(c);
     config_init_default(c);
+    if (len >= 3 && (uint8_t)text[0] == 0xEF && (uint8_t)text[1] == 0xBB && (uint8_t)text[2] == 0xBF) {
+        text += 3;
+        len -= 3;
+    }
     enum { SEC_SETTINGS = 0, SEC_COMMANDS = 1, SEC_HIDDEN = 2, SEC_ROOTS = 3 } sec = SEC_SETTINGS;
     bool saw_commands = false;
     bool saw_roots = false;
@@ -969,8 +1045,16 @@ void config_parse(Config *c, const char *text, size_t len) {
             else if (ascii_ieq(val, "solid")) c->backdrop = BACKDROP_SOLID;
             else c->backdrop = BACKDROP_GLASS;
         } else if (strcmp(key, "opacity") == 0) {
-            int64_t n = 0;
-            if (parse_i64(val, &n)) c->opacity = (uint8_t)(n < 0 ? 0 : (n > 90 ? 90 : n));
+            size_t nl2 = vlen;
+            while (nl2 > 0 && val[nl2 - 1] == '%') nl2--;
+            size_t fl = 0;
+            const char *ns = trim_ascii_slice(val, nl2, &fl);
+            char nb[32];
+            if (fl > 0 && fl < sizeof(nb)) {
+                memcpy(nb, ns, fl); nb[fl] = 0;
+                int64_t n = 0;
+                if (parse_i64(nb, &n)) c->opacity = (uint8_t)(n < 0 ? 0 : (n > 90 ? 90 : n));
+            }
         } else if (strcmp(key, "width") == 0 || strcmp(key, "height") == 0) {
             size_t nl2 = vlen;
             while (nl2 > 0 && val[nl2 - 1] == '%') nl2--;
@@ -1005,27 +1089,32 @@ void config_parse(Config *c, const char *text, size_t len) {
             c->n_extra_roots = 0;
             size_t cap = 4;
             c->extra_roots = (wchar_t **)malloc(cap * sizeof(wchar_t *));
-            const char *rp = val;
-            while (*rp) {
-                const char *sep = rp;
-                while (*sep && *sep != ',') sep++;
-                size_t rl = 0;
-                const char *rt = trim_ascii_slice(rp, (size_t)(sep - rp), &rl);
-                if (rl > 0) {
-                    WBuf wb = {0};
-                    utf8_to_wbuf(rt, rl, &wb);
-                    if (wb.len > 0) {
-                        if (c->n_extra_roots == cap) {
-                            cap *= 2;
-                            wchar_t **nr = (wchar_t **)realloc(c->extra_roots, cap * sizeof(wchar_t *));
-                            if (nr) c->extra_roots = nr;
+            if (c->extra_roots) {
+                const char *rp = val;
+                while (*rp) {
+                    const char *sep = rp;
+                    while (*sep && *sep != ',') sep++;
+                    size_t rl = 0;
+                    const char *rt = trim_ascii_slice(rp, (size_t)(sep - rp), &rl);
+                    if (rl > 0) {
+                        WBuf wb = {0};
+                        utf8_to_wbuf(rt, rl, &wb);
+                        if (wb.len > 0) {
+                            if (c->n_extra_roots == cap) {
+                                size_t nc = cap * 2;
+                                wchar_t **nr = (wchar_t **)realloc(c->extra_roots, nc * sizeof(wchar_t *));
+                                if (!nr) { wb_free(&wb); break; }
+                                c->extra_roots = nr;
+                                cap = nc;
+                            }
+                            wchar_t *dup = xwcsdup_n(wb.data, wb.len);
+                            if (dup) c->extra_roots[c->n_extra_roots++] = dup;
                         }
-                        if (c->extra_roots) c->extra_roots[c->n_extra_roots++] = xwcsdup_n(wb.data, wb.len);
+                        wb_free(&wb);
                     }
-                    wb_free(&wb);
+                    if (!*sep) break;
+                    rp = sep + 1;
                 }
-                if (!*sep) break;
-                rp = sep + 1;
             }
         } else if (strcmp(key, "index_user_folders") == 0) {
             c->index_user_folders = !is_false_val(val);
@@ -1299,12 +1388,7 @@ bool config_set_keybind(char **raw_slot, KeybindList *kl_slot, const char *raw) 
 
 bool config_add_keybind(char **raw_slot, KeybindList *kl_slot, const char *single_raw) {
     Keybind kb = {0};
-    if (!parse_keybind(single_raw, &kb)) return false;
-    if (kb.vk == 0) {
-        kl_slot->count = 0;
-        rebuild_keybind_string(raw_slot, kl_slot);
-        return true;
-    }
+    if (!parse_keybind(single_raw, &kb) || kb.vk == 0) return false;
     for (uint8_t i = 0; i < kl_slot->count; i++) {
         if (kl_slot->items[i].mods == kb.mods && kl_slot->items[i].vk == kb.vk) return true;
     }
@@ -1333,12 +1417,7 @@ bool config_set_quick_mods(Config *c, const char *raw) {
 
 bool config_add_quick_mods(Config *c, const char *single_raw) {
     uint8_t m = 0;
-    if (!parse_mods(single_raw, &m)) return false;
-    if (m == 0) {
-        c->n_quick_mods = 0;
-        rebuild_quick_string(c);
-        return true;
-    }
+    if (!parse_mods(single_raw, &m) || m == 0) return false;
     for (uint8_t i = 0; i < c->n_quick_mods; i++) {
         if (c->hk_quick_mods[i] == m) return true;
     }
@@ -1367,10 +1446,13 @@ void config_set_str(char **slot, const char *val) {
     replace_str(slot, val ? val : "", val ? strlen(val) : 0);
 }
 
-static void derive_title_from_target(const char *tgt, size_t len, ByteBuf *out) {
+static void derive_title_from_target(const char *tgt, size_t len, bool is_path, ByteBuf *out) {
     size_t sl = 0;
     const char *s = trim_ascii_slice(tgt, len, &sl);
-    if (sl > 0 && s[0] == '@') { s++; sl--; s = trim_ascii_slice(s, sl, &sl); }
+    if (!is_path) {
+        if (sl > 0 && s[0] == '@') { s++; sl--; s = trim_ascii_slice(s, sl, &sl); }
+        if (sl > 0 && s[0] == '>') { s++; sl--; s = trim_ascii_slice(s, sl, &sl); }
+    }
     if (sl >= 8 && ascii_ieq_n(s, 8, "https://")) { s += 8; sl -= 8; }
     else if (sl >= 7 && ascii_ieq_n(s, 7, "http://")) { s += 7; sl -= 7; }
 
@@ -1380,7 +1462,7 @@ static void derive_title_from_target(const char *tgt, size_t len, ByteBuf *out) 
         const char *q = (const char *)memchr(s + 1, '"', sl - 1);
         tok = s + 1;
         tl = q ? (size_t)(q - (s + 1)) : sl - 1;
-    } else {
+    } else if (!is_path) {
         for (size_t i = 0; i < sl; i++) {
             if (s[i] == ' ' || s[i] == '\t') { tl = i; break; }
         }
@@ -1448,8 +1530,14 @@ static bool parse_cmd_line_fields(const char *line, ByteBuf *title_out, ByteBuf 
         for (size_t i = 0; i + 2 < ll; i++) {
             if (lhs[i] == ':' && lhs[i + 1] == '/' && lhs[i + 2] == '/') { is_url = true; break; }
         }
-        bool is_path = (ll >= 2 && lhs[1] == ':') || (ll >= 2 && lhs[0] == '\\' && lhs[1] == '\\');
-        if (ll == 0 || is_url || is_path || (ll >= 2 && lhs[0] == '-')) {
+        bool is_path = (ll >= 2 && lhs[1] == ':') ||
+                       (ll >= 2 && lhs[0] == '\\' && lhs[1] == '\\') ||
+                       (ll >= 1 && (lhs[0] == '"' || lhs[0] == '@' || lhs[0] == '>' || lhs[0] == '-'));
+        bool is_proto = (ll >= 6 && ascii_ieq_n(lhs, 6, "shell:")) ||
+                        (ll >= 12 && ascii_ieq_n(lhs, 12, "ms-settings:")) ||
+                        (ll >= 17 && ascii_ieq_n(lhs, 17, "ms-windows-store:")) ||
+                        (ll >= 16 && ascii_ieq_n(lhs, 16, "windowsdefender:"));
+        if (ll == 0 || is_url || is_path || is_proto) {
             eq = NULL;
         }
     }
@@ -1468,7 +1556,7 @@ static bool parse_cmd_line_fields(const char *line, ByteBuf *title_out, ByteBuf 
         if (aliases && al > 0) bb_push_bytes(alias_out, aliases, al);
         bb_push_bytes(tgt_out, rhs, rl);
     } else {
-        derive_title_from_target(s, len, title_out);
+        derive_title_from_target(s, len, false, title_out);
         if (title_out->len == 0) return false;
         bb_push_bytes(tgt_out, s, len);
     }
@@ -1558,7 +1646,7 @@ static bool parse_hidden_line_fields(const char *line, ByteBuf *title_out, ByteB
     } else {
         if (tgtlen >= 2 && tgt[0] == '"' && tgt[tgtlen - 1] == '"') { tgt++; tgtlen -= 2; }
         if (tgtlen == 0) return false;
-        derive_title_from_target(tgt, tgtlen, title_out);
+        derive_title_from_target(tgt, tgtlen, true, title_out);
     }
     bb_push_bytes(tgt_out, tgt, tgtlen);
     return title_out->len > 0 && tgt_out->len > 0;
@@ -1582,12 +1670,23 @@ bool config_update_hidden_line(Config *c, size_t idx, const char *line) {
     if (idx >= c->n_hidden) return false;
     ByteBuf title = {0}, tgt = {0};
     if (!parse_hidden_line_fields(line, &title, &tgt)) { bb_free(&title); bb_free(&tgt); return false; }
+    char *low = xstrndup((const char *)tgt.data, tgt.len);
+    if (!low) { bb_free(&title); bb_free(&tgt); return false; }
+    fz_fold_inplace((uint8_t *)low, tgt.len);
+    bool dup = false;
     for (size_t i = 0; i < c->n_hidden; i++) {
-        if (i != idx && ascii_ieq(c->hidden[i].target, (const char *)tgt.data)) {
-            bb_free(&title); bb_free(&tgt);
-            return false;
+        if (i == idx) continue;
+        size_t elen = strlen(c->hidden[i].target);
+        char *elow = xstrndup(c->hidden[i].target, elen);
+        if (elow) {
+            fz_fold_inplace((uint8_t *)elow, elen);
+            if (strcmp(elow, low) == 0) dup = true;
+            free(elow);
         }
+        if (dup) break;
     }
+    free(low);
+    if (dup) { bb_free(&title); bb_free(&tgt); return false; }
     free(c->hidden[idx].title);
     free(c->hidden[idx].target);
     c->hidden[idx].title = xstrndup((const char *)title.data, title.len);
@@ -1623,9 +1722,24 @@ static wchar_t *clean_extra_root_w(const uint16_t *path_w, size_t len) {
     while (a < b && (path_w[a] == L' ' || path_w[a] == L'\t')) a++;
     while (b > a && (path_w[b - 1] == L' ' || path_w[b - 1] == L'\t')) b--;
     if (b - a >= 2 && path_w[a] == L'"' && path_w[b - 1] == L'"') { a++; b--; }
-    while (b > a + 3 && path_w[b - 1] == L'\\') b--;
     if (b <= a) return NULL;
-    return xwcsdup_n(path_w + a, b - a);
+    size_t n = b - a;
+    wchar_t *out = xwcsdup_n(path_w + a, n);
+    if (!out) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        if (out[i] == L'/') out[i] = L'\\';
+    }
+    bool is_drive = n >= 2 &&
+        ((out[0] >= L'A' && out[0] <= L'Z') || (out[0] >= L'a' && out[0] <= L'z')) &&
+        out[1] == L':';
+    size_t min_len = is_drive ? 3 : 1;
+    while (n > min_len && out[n - 1] == L'\\') n--;
+    if (is_drive && n == 3 && out[2] != L'\\') {
+        while (n > 2 && out[n - 1] == L'\\') n--;
+    }
+    out[n] = 0;
+    if (n == 0) { free(out); return NULL; }
+    return out;
 }
 
 bool config_add_extra_root(Config *c, const uint16_t *path_w, size_t len) {
@@ -1759,7 +1873,7 @@ static bool create_startup_task_xml(const wchar_t *exe) {
     if (local_dir(&tmp) && wb_push_wstr(&tmp, L"\\lyaris_task.xml")) {
         if (write_file_atomic((const wchar_t *)tmp.data, xml.data, xml.len * sizeof(uint16_t))) {
             const wchar_t *cargs[] = { L"/Create", L"/F", L"/TN", L"Lyaris", L"/XML", (const wchar_t *)tmp.data };
-            ok = run_quiet(L"schtasks.exe", cargs, 6);
+            ok = run_sys_quiet(L"schtasks.exe", cargs, 6);
             DeleteFileW((const wchar_t *)tmp.data);
         }
     }
@@ -1774,7 +1888,7 @@ int helper_startup(int argc, wchar_t **argv) {
     bool enable = !(argc > 1 && _wcsicmp(argv[1], L"off") == 0);
     if (!enable) {
         const wchar_t *dargs[] = { L"/Delete", L"/F", L"/TN", L"Lyaris" };
-        return run_quiet(L"schtasks.exe", dargs, 4) ? 0 : 1;
+        return run_sys_quiet(L"schtasks.exe", dargs, 4) ? 0 : 1;
     }
     WBuf exe = {0};
     bool ok = current_exe_path(&exe) && create_startup_task_xml((const wchar_t *)exe.data);
@@ -1787,14 +1901,14 @@ static DWORD WINAPI sync_task_thread(LPVOID param) {
     const wchar_t *qargs[] = { L"/Query", L"/TN", L"Lyaris", L"/XML" };
     DWORD code = 1;
     ByteBuf qout = {0};
-    bool ran = run_capture_stdout(L"schtasks.exe", qargs, 4, &code, &qout);
+    bool ran = run_sys_capture_stdout(L"schtasks.exe", qargs, 4, &code, &qout);
     bool exists = ran && code == 0;
     bool need_elev = false;
 
     if (!a->enabled) {
         if (exists) {
             const wchar_t *dargs[] = { L"/Delete", L"/F", L"/TN", L"Lyaris" };
-            if (!run_quiet(L"schtasks.exe", dargs, 4) && !is_elevated()) need_elev = true;
+            if (!run_sys_quiet(L"schtasks.exe", dargs, 4) && !is_elevated()) need_elev = true;
         }
         goto done;
     }

@@ -35,9 +35,8 @@ $commonFlags = @(
 
 Write-Host "[1/5] Building CRT-free taskbar COM tap (lyaris_tb.dll)..."
 $tbDll = Join-Path $build 'lyaris_tb.dll'
-& $gcc -std=c11 -shared -Oz -flto -s -nostdlib -fno-ident `
+& $gcc -std=c11 -D_WIN32_WINNT=0x0A00 -DNTDDI_VERSION=0x0A00000B @archFlags -shared -Oz -flto -s -nostdlib -fno-ident `
     -Wall -Wextra -Werror `
-    -fno-asynchronous-unwind-tables -fno-unwind-tables `
     -fmerge-all-constants `
     -fno-align-functions -fno-align-loops -fno-align-jumps -fno-align-labels `
     -ffunction-sections -fdata-sections `

@@ -148,7 +148,7 @@ static inline int word_start(const uint8_t *s, int i) {
     if ((c & 0xC0) == 0x80) return 0;
     if (is_sep(p)) return !is_sep(c);
     int pl = p >= 'a' && p <= 'z', pu = p >= 'A' && p <= 'Z';
-    if (c >= 'A' && c <= 'Z' && pl) return 1;
+    if (c >= 'A' && c <= 'Z' && (pl || p >= 0x80)) return 1;
     if (c >= '0' && c <= '9' && (pl || pu)) return 1;
     return 0;
 }
@@ -161,19 +161,23 @@ static inline int is_cjk_cp(uint32_t cp) {
 }
 
 static __attribute__((noinline, cold)) int32_t fz_fuzzy_utf8(const uint8_t *q, int qlen, const uint8_t *b, const uint8_t *s, int n, int lenpen) {
-    uint32_t qc[64], bc[MAXN];
+    uint32_t qc[MAXN], bc[MAXN];
     uint8_t ws_b[MAXN], ws_c[MAXN];
-    int qcn = utf8_to_cps(q, qlen, qc, NULL, NULL, 64);
+    int qcn = utf8_to_cps(q, qlen, qc, NULL, NULL, MAXN);
     if (qcn < 2) return 0;
     for (int i = 0; i < n; i++) ws_b[i] = (uint8_t)word_start(s, i);
     int bcn = utf8_to_cps(b, n, bc, ws_b, ws_c, MAXN);
-    for (int i = 0; i < bcn; i++) if (is_cjk_cp(bc[i])) ws_c[i] = 1;
+    for (int i = 0; i < bcn; i++) {
+        if (is_cjk_cp(bc[i])) ws_c[i] = 1;
+        else if (i > 0 && is_cjk_cp(bc[i - 1])) ws_c[i] = 1;
+    }
     int qi = 0;
     for (int i = 0; i < bcn && qi < qcn; i++) if (bc[i] == qc[qi]) qi++;
     if (qi < qcn) return 0;
-    int raw = fuzzy_dp_u32(qc, qcn, bc, ws_c, bcn);
-    if (raw < qcn * 22) return 0;
-    int maxraw = qcn * 66 + 20;
+    int qn = qcn > 64 ? 64 : qcn;
+    int raw = fuzzy_dp_u32(qc, qn, bc, ws_c, bcn);
+    if (raw < qn * 22) return 0;
+    int maxraw = qn * 66 + 20;
     int sc = 1000 + (raw * 3000) / maxraw - lenpen * 3;
     if (sc > 4999) sc = 4999;
     return sc < 1 ? 1 : sc;
@@ -284,6 +288,9 @@ LY_HOT int32_t fz_score(const uint8_t *q, int32_t qlen, const uint8_t *s, int32_
 }
 
 int32_t fz_score_query(const uint8_t *q, int32_t qlen, const uint8_t *s, int32_t slen, int32_t allow_fuzzy) {
+    while (qlen > 0 && *q == ' ') { q++; qlen--; }
+    while (qlen > 0 && q[qlen - 1] == ' ') qlen--;
+    if (qlen <= 0) return 0;
     int32_t whole = fz_score(q, qlen, s, slen, allow_fuzzy);
     if (whole >= 5001) return whole;
 

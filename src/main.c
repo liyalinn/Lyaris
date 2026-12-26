@@ -5,8 +5,11 @@
 #define VK_NOOP 0xE8u
 #define WM_HK_RELEASE_SOLO (WM_APP + 1)
 #define WM_HK_TAP_NOOP     (WM_APP + 2)
+#define WM_HK_CAP_NOOP     (WM_APP + 3)
 
 static volatile LONG_PTR g_hk_target = 0;
+static volatile LONG_PTR g_capture_hwnd = 0;
+static volatile LONG g_cap_swallow_vk = 0;
 static OpenHotkey g_ll_hks[MAX_HOTKEYS];
 static volatile LONG g_n_ll_hks = 0;
 static volatile LONG g_ll_held_vk = 0;
@@ -14,11 +17,18 @@ static volatile LONG g_ll_held_time = 0;
 static volatile LONG g_solo_win_vk = 0;
 static volatile LONG g_solo_win_dirty = 0;
 static volatile LONG g_hook_tid = 0;
+static volatile LONG g_hook_stop = 0;
 static HANDLE g_hook_thread = NULL;
 
 static inline bool hk_down(int vk) { return GetAsyncKeyState(vk) < 0; }
 static inline bool hk_mouse_down(void) {
     return hk_down(VK_LBUTTON) || hk_down(VK_RBUTTON) || hk_down(VK_MBUTTON);
+}
+static inline bool hk_is_mod_vk(DWORD vk) {
+    return vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT ||
+           vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL ||
+           vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU ||
+           vk == VK_LWIN || vk == VK_RWIN;
 }
 
 void hotkey_tap_noop(void) {
@@ -50,9 +60,34 @@ static LRESULT CALLBACK hk_ll_proc(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION) {
         const KBDLLHOOKSTRUCT *k = (const KBDLLHOOKSTRUCT *)lp;
         if ((k->flags & LLKHF_INJECTED) == 0) {
-            LONG n = InterlockedCompareExchange(&g_n_ll_hks, 0, 0);
             bool is_down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
             bool is_up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
+
+            HWND cap_w = (HWND)InterlockedCompareExchangePointer((PVOID *)&g_capture_hwnd, NULL, NULL);
+            if (cap_w != NULL) {
+                if (is_up) {
+                    LONG sw = InterlockedCompareExchange(&g_cap_swallow_vk, 0, 0);
+                    if (sw != 0 && k->vkCode == (DWORD)sw) {
+                        InterlockedExchange(&g_cap_swallow_vk, 0);
+                        return 1;
+                    }
+                } else if (is_down && GetForegroundWindow() == cap_w) {
+                    if ((hk_down(VK_LWIN) || hk_down(VK_RWIN)) && !hk_is_mod_vk(k->vkCode)) {
+                        uint32_t hmods = HK_MOD_WIN |
+                                         (hk_down(VK_MENU) ? HK_MOD_ALT : 0u) |
+                                         (hk_down(VK_CONTROL) ? HK_MOD_CTRL : 0u) |
+                                         (hk_down(VK_SHIFT) ? HK_MOD_SHIFT : 0u);
+                        InterlockedExchange(&g_cap_swallow_vk, (LONG)k->vkCode);
+                        DWORD tid = (DWORD)InterlockedCompareExchange(&g_hook_tid, 0, 0);
+                        if (tid) PostThreadMessageW(tid, WM_HK_CAP_NOOP, 0, 0);
+                        PostMessageW(cap_w, WM_APP_CAP_KEY, (WPARAM)k->vkCode, (LPARAM)hmods);
+                        return 1;
+                    }
+                }
+                return CallNextHookEx(NULL, code, wp, lp);
+            }
+
+            LONG n = InterlockedCompareExchange(&g_n_ll_hks, 0, 0);
 
             bool has_solo = false;
             bool matches_solo = false;
@@ -104,6 +139,15 @@ static LRESULT CALLBACK hk_ll_proc(int code, WPARAM wp, LPARAM lp) {
                     return 1;
                 }
             } else if (is_down) {
+                LONG held = InterlockedCompareExchange(&g_ll_held_vk, 0, 0);
+                if (held != 0 && k->vkCode == (DWORD)held) {
+                    DWORD prev_t = (DWORD)InterlockedCompareExchange(&g_ll_held_time, 0, 0);
+                    if ((k->time - prev_t) <= 1200u) {
+                        InterlockedExchange(&g_ll_held_time, (LONG)k->time);
+                        return 1;
+                    }
+                    InterlockedExchange(&g_ll_held_vk, 0);
+                }
                 for (LONG i = 0; i < n; i++) {
                     uint32_t w = g_ll_hks[i].mods, v = g_ll_hks[i].vk;
                     if (v != 0 && v != VK_LWIN && v != VK_RWIN && k->vkCode == v) {
@@ -112,12 +156,6 @@ static LRESULT CALLBACK hk_ll_proc(int code, WPARAM wp, LPARAM lp) {
                                         (hk_down(VK_SHIFT) ? HK_MOD_SHIFT : 0u) |
                                         ((hk_down(VK_LWIN) || hk_down(VK_RWIN)) ? HK_MOD_WIN : 0u);
                         if (have == w) {
-                            LONG prev = InterlockedCompareExchange(&g_ll_held_vk, 0, 0);
-                            DWORD prev_t = (DWORD)InterlockedCompareExchange(&g_ll_held_time, 0, 0);
-                            if (prev == (LONG)v && (k->time - prev_t) <= 1200u) {
-                                InterlockedExchange(&g_ll_held_time, (LONG)k->time);
-                                return 1;
-                            }
                             InterlockedExchange(&g_ll_held_vk, (LONG)v);
                             InterlockedExchange(&g_ll_held_time, (LONG)k->time);
                             DWORD tid = (DWORD)InterlockedCompareExchange(&g_hook_tid, 0, 0);
@@ -139,6 +177,8 @@ typedef struct {
 
 static DWORD WINAPI hk_thread_proc(LPVOID p) {
     HookInit *init = (HookInit *)p;
+    MSG msg;
+    PeekMessageW(&msg, NULL, WM_USER, WM_USER, PM_NOREMOVE);
     DWORD tid = GetCurrentThreadId();
     InterlockedExchange(&g_hook_tid, (LONG)tid);
     HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, hk_ll_proc, GetModuleHandleW(NULL), 0);
@@ -148,14 +188,15 @@ static DWORD WINAPI hk_thread_proc(LPVOID p) {
         InterlockedExchange(&g_hook_tid, 0);
         return 0;
     }
-    MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+    while (InterlockedCompareExchange(&g_hook_stop, 0, 0) == 0 && GetMessageW(&msg, NULL, 0, 0) > 0) {
         if (msg.message == WM_HK_RELEASE_SOLO) {
             release_solo_win((uint16_t)msg.wParam);
             PostMessageW((HWND)g_hk_target, WM_HOTKEY, 1, 0);
         } else if (msg.message == WM_HK_TAP_NOOP) {
             hotkey_tap_noop();
             PostMessageW((HWND)g_hk_target, WM_HOTKEY, 1, 0);
+        } else if (msg.message == WM_HK_CAP_NOOP) {
+            hotkey_tap_noop();
         }
     }
     UnhookWindowsHookEx(hook);
@@ -163,12 +204,39 @@ static DWORD WINAPI hk_thread_proc(LPVOID p) {
     return 0;
 }
 
+static bool hk_spawn_thread(void) {
+    InterlockedExchange(&g_hook_stop, 0);
+    HookInit init = { CreateEventW(NULL, TRUE, FALSE, NULL), false };
+    if (!init.ready_evt) return false;
+    HANDLE th = CreateThread(NULL, 256 * 1024, hk_thread_proc, &init, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    bool hook_ok = false;
+    if (th) {
+        WaitForSingleObject(init.ready_evt, INFINITE);
+        hook_ok = init.ok;
+        if (hook_ok) g_hook_thread = th;
+        else {
+            WaitForSingleObject(th, 1500);
+            CloseHandle(th);
+        }
+    }
+    CloseHandle(init.ready_evt);
+    return hook_ok;
+}
+
 void hotkey_uninstall(HWND hwnd) {
     for (int id = 1; id <= MAX_HOTKEYS; id++) UnregisterHotKey(hwnd, id);
+    InterlockedExchangePointer((PVOID *)&g_capture_hwnd, NULL);
+    InterlockedExchange(&g_cap_swallow_vk, 0);
+    InterlockedExchange(&g_hook_stop, 1);
     LONG tid = InterlockedExchange(&g_hook_tid, 0);
-    if (tid != 0) PostThreadMessageW((DWORD)tid, WM_QUIT, 0, 0);
+    if (tid != 0) {
+        for (int tries = 0; tries < 5; tries++) {
+            if (PostThreadMessageW((DWORD)tid, WM_QUIT, 0, 0)) break;
+            Sleep(5);
+        }
+    }
     if (g_hook_thread) {
-        WaitForSingleObject(g_hook_thread, 1500);
+        WaitForSingleObject(g_hook_thread, 3000);
         CloseHandle(g_hook_thread);
         g_hook_thread = NULL;
     }
@@ -176,6 +244,13 @@ void hotkey_uninstall(HWND hwnd) {
     InterlockedExchange(&g_ll_held_vk, 0);
     InterlockedExchange(&g_solo_win_vk, 0);
     InterlockedExchange(&g_solo_win_dirty, 0);
+}
+
+bool hotkey_begin_capture(HWND hwnd) {
+    hotkey_uninstall(hwnd);
+    InterlockedExchangePointer((PVOID *)&g_capture_hwnd, (PVOID)hwnd);
+    InterlockedExchange(&g_cap_swallow_vk, 0);
+    return hk_spawn_thread();
 }
 
 bool hotkey_install(HWND hwnd, const OpenHotkey *hks, size_t n) {
@@ -201,18 +276,7 @@ bool hotkey_install(HWND hwnd, const OpenHotkey *hks, size_t n) {
     memcpy(g_ll_hks, ll_list, n_ll * sizeof(OpenHotkey));
     InterlockedExchange(&g_n_ll_hks, (LONG)n_ll);
 
-    HookInit init = { CreateEventW(NULL, TRUE, FALSE, NULL), false };
-    if (!init.ready_evt) return false;
-    HANDLE th = CreateThread(NULL, 256 * 1024, hk_thread_proc, &init, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    bool hook_ok = false;
-    if (th) {
-        WaitForSingleObject(init.ready_evt, INFINITE);
-        hook_ok = init.ok;
-        if (hook_ok) g_hook_thread = th;
-        else CloseHandle(th);
-    }
-    CloseHandle(init.ready_evt);
-    return all_ok && hook_ok;
+    return all_ok && hk_spawn_thread();
 }
 
 static int helper_apps(int argc, wchar_t **argv) {
@@ -329,6 +393,9 @@ static void delete_dir_tree_w(const wchar_t *dir) {
         }
         wb_free(&pat);
     }
+    if (a & FILE_ATTRIBUTE_READONLY) {
+        SetFileAttributesW(dir, a & ~FILE_ATTRIBUTE_READONLY);
+    }
     if (!RemoveDirectoryW(dir) && is_elevated()) {
         MoveFileExW(dir, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
     }
@@ -375,17 +442,12 @@ static int helper_uninstall(void) {
     const wchar_t *qargs[] = { L"/Query", L"/TN", L"Lyaris" };
     const wchar_t *dargs[] = { L"/Delete", L"/F", L"/TN", L"Lyaris" };
     bool task_left = false;
-    if (run_quiet(L"schtasks.exe", qargs, 3)) {
-        if (!run_quiet(L"schtasks.exe", dargs, 4)) task_left = true;
+    if (run_sys_quiet(L"schtasks.exe", qargs, 3)) {
+        if (!run_sys_quiet(L"schtasks.exe", dargs, 4)) task_left = true;
     }
 
     if (!is_elevated() && (need_policy || task_left)) {
-        WBuf cmd = {0};
-        wb_push_wstr(&cmd, L"@\"");
-        wb_push_slice(&cmd, exe.data, exe.len);
-        wb_push_wstr(&cmd, L"\" --uninstall");
-        int32_t ok = sh_run(cmd.data, (const uint16_t *)L"runas");
-        wb_free(&cmd);
+        int32_t ok = sh_run_elevated_wait(exe.data, (const uint16_t *)L"--uninstall");
         wb_free(&loc);
         wb_free(&roam);
         wb_free(&exe);
@@ -430,8 +492,16 @@ static int helper_uninstall(void) {
 
     SetEnvironmentVariableW(L"LY_EXE", (const wchar_t *)exe.data);
     if (loc.len > 0) SetEnvironmentVariableW(L"LY_LOC", (const wchar_t *)loc.data);
+    WBuf cmd_exe = {0};
     WBuf cmd = {0};
-    wb_push_wstr(&cmd, L"cmd.exe /d /c \"ping 127.0.0.1 -n 2 >nul & del /f /q \"%LY_EXE%\"");
+    bool has_cmd = sys_tool_path(L"cmd.exe", &cmd_exe);
+    if (has_cmd) {
+        wb_push_char(&cmd, L'"');
+        wb_push_slice(&cmd, cmd_exe.data, cmd_exe.len);
+        wb_push_wstr(&cmd, L"\" /d /c \"ping 127.0.0.1 -n 3 >nul & del /f /q \"%LY_EXE%\"");
+    } else {
+        wb_push_wstr(&cmd, L"cmd.exe /d /c \"ping 127.0.0.1 -n 3 >nul & del /f /q \"%LY_EXE%\"");
+    }
     if (loc.len > 0) wb_push_wstr(&cmd, L" & rmdir /s /q \"%LY_LOC%\" 2>nul");
     if (rm_parent) {
         WBuf pdir = {0};
@@ -442,17 +512,22 @@ static int helper_uninstall(void) {
     }
     wb_push_wstr(&cmd, L"\"");
 
+    wchar_t sys_dir[MAX_PATH * 2];
+    UINT sdn = GetSystemDirectoryW(sys_dir, (UINT)(sizeof(sys_dir) / sizeof(sys_dir[0])));
+    const wchar_t *cwd = (sdn > 0 && sdn < sizeof(sys_dir) / sizeof(sys_dir[0])) ? sys_dir : NULL;
+
     STARTUPINFOW si;
     memset(&si, 0, sizeof(si));
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof(pi));
-    if (CreateProcessW(NULL, (LPWSTR)cmd.data, NULL, NULL, FALSE,
-                       CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, NULL, &si, &pi)) {
+    if (CreateProcessW(has_cmd ? (const wchar_t *)cmd_exe.data : NULL, (LPWSTR)cmd.data, NULL, NULL, FALSE,
+                       CREATE_NO_WINDOW | DETACHED_PROCESS, NULL, cwd, &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
 
+    wb_free(&cmd_exe);
     wb_free(&cmd);
     wb_free(&loc);
     wb_free(&roam);

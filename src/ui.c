@@ -506,10 +506,12 @@ typedef struct {
     int32_t last_mx;
     int32_t last_my;
     bool drag_text;
+    bool row_captured;
     int32_t press_row;
     bool suppress_char;
 
     AppsCache *apps;
+    wchar_t *pending_apps_path;
     Indexer *indexer;
     History history;
     Favorites favorites;
@@ -596,6 +598,8 @@ static bool is_fullscreen_on(HWND hwnd, const RECT *mon) {
             return false;
         }
     }
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if ((style & WS_CAPTION) == WS_CAPTION && IsZoomed(hwnd)) return false;
     RECT r;
     if (!GetWindowRect(hwnd, &r)) return false;
     return r.left <= mon->left && r.top <= mon->top && r.right >= mon->right && r.bottom >= mon->bottom;
@@ -938,7 +942,20 @@ static bool filter_matches_u8(const uint8_t *q8, size_t qlen, const char *a, con
 
 static void ui_build_filter_q8(const Ui *u, ByteBuf *out) {
     if (u->adding_item || u->editing_setting >= 0 || u->edit_sub_idx >= 0 || u->text_len == 0) return;
-    wtf8_push(out, u->text, u->text_len);
+    size_t a = 0, b = u->text_len;
+    while (a < b && (u->text[a] == L' ' || u->text[a] == L'\t' || u->text[a] == L'\r' || u->text[a] == L'\n')) a++;
+    while (b > a && (u->text[b - 1] == L' ' || u->text[b - 1] == L'\t' || u->text[b - 1] == L'\r' || u->text[b - 1] == L'\n')) b--;
+    for (size_t i = a; i < b; ) {
+        uint16_t c = u->text[i];
+        if (c == L' ' || c == L'\t' || c == L'\r' || c == L'\n') {
+            bb_push_byte(out, ' ');
+            while (i < b && (u->text[i] == L' ' || u->text[i] == L'\t' || u->text[i] == L'\r' || u->text[i] == L'\n')) i++;
+        } else {
+            size_t st = i;
+            while (i < b && u->text[i] != L' ' && u->text[i] != L'\t' && u->text[i] != L'\r' && u->text[i] != L'\n') i++;
+            wtf8_push(out, u->text + st, i - st);
+        }
+    }
     if (out->data) fz_fold_inplace(out->data, out->len);
 }
 
@@ -1073,7 +1090,8 @@ static void ui_build_settings_rows(Ui *u) {
                 default: break;
             }
 
-            if (u->capturing_hk && u->cap_setting == (SettingId)sid) {
+            bool is_cap = u->capturing_hk && u->cap_setting == (SettingId)sid;
+            if (is_cap) {
                 if (u->cap_append && val[0] && !ascii_ieq(val, "none")) {
                     size_t vl = strlen(val);
                     if (vl + 5 < sizeof(val)) memcpy(val + vl, ", ...", 6);
@@ -1082,7 +1100,7 @@ static void ui_build_settings_rows(Ui *u) {
                     v = "";
                 }
             }
-            if (filter_matches_u8(q8, qlen, lbl, v) ||
+            if (is_cap || filter_matches_u8(q8, qlen, lbl, v) ||
                 ((SettingId)sid == SET_EXIT && filter_matches_u8(q8, qlen, "exit", NULL))) {
                 cfg_rows_push_u8(u, lbl, v, gl, sid, acc);
             }
@@ -1390,7 +1408,7 @@ static void ui_draw(const Ui *u, rs_surface *dst, int32_t off, int32_t bh) {
     int32_t x1 = m->w - m->side;
 
     if (u->page == PAGE_SEARCH) {
-        for (size_t fi = 0; fi < u->items.len; fi++) {
+        for (size_t fi = 0; fi < vis_count; fi++) {
             int32_t ry = ui_row_y(u, fi);
             if (ry + m->row_h <= off || ry >= off + bh) continue;
             const ResultItem *it = &u->items.items[fi];
@@ -1642,14 +1660,14 @@ static void ui_finish_picker(Ui *u, bool ok) {
 
 static void ui_maybe_refresh_apps(Ui *u, bool force) {
     uint64_t now = now_secs();
-    bool stale = (now > u->apps_refreshed && now - u->apps_refreshed > 3600ULL);
+    bool stale = (u->apps_refreshed > 0 && now > u->apps_refreshed && now - u->apps_refreshed > 3600ULL);
     uint32_t need_px = (uint32_t)u->m.icon;
     uint32_t want_px = (u->apps && u->apps->icon_px > need_px) ? u->apps->icon_px : need_px;
     bool wrong_size = (!u->apps || u->apps->icon_px < need_px);
-    bool dirty = InterlockedCompareExchange(&u->indexer->apps_dirty, 0, 0) != 0;
+    bool dirty = u->indexer && InterlockedCompareExchange(&u->indexer->apps_dirty, 0, 0) != 0;
     if (!(force || stale || wrong_size || dirty) || u->helper_running) return;
 
-    FileIndex *fi = indexer_get(u->indexer);
+    FileIndex *fi = u->indexer ? indexer_get(u->indexer) : NULL;
     WBuf exts = {0};
     apps_build_exts_arg(fi, &exts);
     if (fi) fi_release(fi);
@@ -1664,12 +1682,11 @@ static void ui_maybe_refresh_apps(Ui *u, bool force) {
         exts.data ? (const wchar_t *)exts.data : L""
     };
     HANDLE child = ui_spawn_helper(u, args, 4, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, false);
-    wb_free(&out);
     wb_free(&exts);
-    if (!child) return;
+    if (!child) { wb_free(&out); return; }
 
     ChildWaitCtx *ctx = (ChildWaitCtx *)malloc(sizeof(ChildWaitCtx));
-    if (!ctx) { CloseHandle(child); return; }
+    if (!ctx) { CloseHandle(child); wb_free(&out); return; }
     ctx->proc = child;
     ctx->hwnd = u->hwnd;
     ctx->msg = WM_APP_APPS_READY;
@@ -1677,31 +1694,43 @@ static void ui_maybe_refresh_apps(Ui *u, bool force) {
     HANDLE th = CreateThread(NULL, 256 * 1024, child_wait_thread, ctx, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (th) {
         CloseHandle(th);
+        free(u->pending_apps_path);
+        u->pending_apps_path = xwcsdup_n(out.data, out.len);
         u->helper_running = true;
         u->apps_refreshed = now;
-        InterlockedExchange(&u->indexer->apps_dirty, 0);
-        SetEvent(u->indexer->rescan_evt);
+        if (u->indexer) {
+            InterlockedExchange(&u->indexer->apps_dirty, 0);
+            SetEvent(u->indexer->rescan_evt);
+        }
     } else {
         CloseHandle(child);
         free(ctx);
+    }
+    wb_free(&out);
+}
+
+static void ui_load_apps_path(Ui *u, const wchar_t *path, bool use_now) {
+    if (!path || !*path) return;
+    if (u->apps && u->apps->path && wcscmp(u->apps->path, path) == 0) return;
+    AppsCache *ac = apps_cache_open(path);
+    if (ac) {
+        uint64_t now = now_secs();
+        uint64_t mt = 0;
+        if (use_now) {
+            u->apps_refreshed = now;
+        } else {
+            u->apps_refreshed = file_mtime_secs(path, &mt) ? (mt > now ? now : mt) : now;
+        }
+        apps_cache_free(u->apps);
+        u->apps = ac;
+        apps_prune_caches(path);
     }
 }
 
 static void ui_load_newest_apps(Ui *u) {
     WBuf p = {0};
     if (!apps_newest_cache(&p)) return;
-    if (u->apps && u->apps->path && wcscmp(u->apps->path, (const wchar_t *)p.data) == 0) {
-        wb_free(&p);
-        return;
-    }
-    AppsCache *ac = apps_cache_open((const wchar_t *)p.data);
-    if (ac) {
-        uint64_t mt = 0;
-        u->apps_refreshed = file_mtime_secs((const wchar_t *)p.data, &mt) ? mt : 0;
-        apps_cache_free(u->apps);
-        u->apps = ac;
-        apps_prune_caches((const wchar_t *)p.data);
-    }
+    ui_load_apps_path(u, (const wchar_t *)p.data, false);
     wb_free(&p);
 }
 
@@ -1905,9 +1934,11 @@ static void ui_hide_with(Ui *u, bool restore_prev, HWND next_fg) {
 
     ShowWindow(u->hwnd, SW_HIDE);
     KillTimer(u->hwnd, TIMER_CARET);
-    if (u->drag_text) {
-        ReleaseCapture();
+    u->press_row = -1;
+    if (u->drag_text || u->row_captured) {
         u->drag_text = false;
+        u->row_captured = false;
+        ReleaseCapture();
     }
     if (fs_win) {
         if (restore_prev && IsWindow(fs_win) && IsWindowVisible(fs_win)) {
@@ -1926,9 +1957,21 @@ static void ui_hide_with(Ui *u, bool restore_prev, HWND next_fg) {
 
 static void ui_hide(Ui *u) { ui_hide_with(u, false, NULL); }
 
+static void ui_quit(Ui *u) {
+    if (u->visible) ui_hide(u);
+    if (u->fs_proc) {
+        WaitForSingleObject(u->fs_proc, 1000);
+        CloseHandle(u->fs_proc);
+        u->fs_proc = NULL;
+    }
+    hotkey_uninstall(u->hwnd);
+    DestroyWindow(u->hwnd);
+}
+
 static void ui_enter_page(Ui *u, UiPage pg, size_t initial_sel, size_t initial_scroll) {
     ui_cancel_capture(u);
     u->page = pg;
+    u->press_row = -1;
     u->adding_item = false;
     u->editing_setting = -1;
     u->edit_sub_idx = -1;
@@ -2047,7 +2090,7 @@ static void ui_start_hk_capture(Ui *u, SettingId sid, bool append) {
     u->cap_setting = sid;
     u->cap_win_vk = 0;
     u->cap_mods = 0;
-    if (sid == SET_HK_OPEN) hotkey_uninstall(u->hwnd);
+    if (sid == SET_HK_OPEN) hotkey_begin_capture(u->hwnd);
     ui_refresh(u, false);
     ui_redraw(u);
 }
@@ -2258,7 +2301,7 @@ static void ui_cycle_setting(Ui *u, SettingId sid, int dir) {
         }
         case SET_EXIT:
             if (dir != 2) return;
-            DestroyWindow(u->hwnd);
+            ui_quit(u);
             return;
         default:
             return;
@@ -2323,7 +2366,13 @@ static bool ui_handle_capture_keydown(Ui *u, uint16_t vk) {
 
     if (u->cap_setting == SET_HK_QUICK) {
         if ((vk == VK_BACK || vk == VK_DELETE) && mods == 0) {
-            ui_commit_hotkey_capture(u, "none");
+            if (u->cap_append) {
+                ui_cancel_capture(u);
+                ui_refresh(u, false);
+                ui_redraw(u);
+            } else {
+                ui_commit_hotkey_capture(u, "none");
+            }
             return true;
         }
         if (vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU) u->cap_mods |= MOD_BIT_ALT;
@@ -2339,8 +2388,10 @@ static bool ui_handle_capture_keydown(Ui *u, uint16_t vk) {
             return true;
         }
         if (is_modifier_vk(vk)) return true;
+        bool win_down = (u->cap_win_vk != 0 || key_down(VK_LWIN) || key_down(VK_RWIN));
+        u->cap_win_vk = 0;
         uint32_t hmods = (alt ? HK_MOD_ALT : 0u) | (ctrl ? HK_MOD_CTRL : 0u) | (shift ? HK_MOD_SHIFT : 0u) |
-                         ((u->cap_win_vk != 0 || key_down(VK_LWIN) || key_down(VK_RWIN)) ? HK_MOD_WIN : 0u);
+                         (win_down ? HK_MOD_WIN : 0u);
         if ((hmods & (HK_MOD_ALT | HK_MOD_CTRL | HK_MOD_WIN)) == 0 && !(vk >= VK_F1 && vk <= VK_F24)) {
             MessageBeep(MB_ICONWARNING);
             return true;
@@ -2348,13 +2399,21 @@ static bool ui_handle_capture_keydown(Ui *u, uint16_t vk) {
         char raw[64];
         if (format_hotkey_raw(hmods, vk, raw, sizeof(raw))) {
             ui_commit_hotkey_capture(u, raw);
+        } else {
+            MessageBeep(MB_ICONWARNING);
         }
         return true;
     }
 
     if (is_modifier_vk(vk)) return true;
     if ((vk == VK_BACK || vk == VK_DELETE) && mods == 0) {
-        ui_commit_hotkey_capture(u, "none");
+        if (u->cap_append) {
+            ui_cancel_capture(u);
+            ui_refresh(u, false);
+            ui_redraw(u);
+        } else {
+            ui_commit_hotkey_capture(u, "none");
+        }
         return true;
     }
     if ((mods & (MOD_BIT_ALT | MOD_BIT_CTRL)) == 0 && !(vk >= VK_F1 && vk <= VK_F24)) {
@@ -2675,7 +2734,7 @@ static void ui_activate(Ui *u, size_t idx, bool as_admin) {
     if (idx >= u->items.len) return;
     ItemKind kind = u->items.items[idx].kind;
     size_t tlen = u->items.items[idx].target_len;
-    if (kind == KIND_COMMAND && !as_admin && is_configure_target(u->items.items[idx].target, tlen)) {
+    if (kind == KIND_COMMAND && is_configure_target(u->items.items[idx].target, tlen)) {
         ui_enter_page(u, PAGE_SETTINGS, 0, 0);
         return;
     }
@@ -3112,7 +3171,7 @@ static bool ui_on_key(Ui *u, uint16_t vk) {
                 ui_delete_sel(u);
                 ui_text_changed(u);
             }
-        } else if (u->page == PAGE_SEARCH && u->sel < u->items.len) {
+        } else if (vk == 'C' && u->page == PAGE_SEARCH && u->sel < u->items.len) {
             const ResultItem *it = &u->items.items[u->sel];
             if (it->kind == KIND_FILE || it->kind == KIND_FOLDER || it->kind == KIND_URL) {
                 set_clipboard(u->hwnd, it->target, it->target_len);
@@ -3152,6 +3211,7 @@ static size_t ui_caret_from_x(const Ui *u, int32_t x) {
     size_t best = 0;
     int32_t best_d = iabs32(u->stops[0] - rel);
     for (size_t i = 1; i <= u->text_len; i++) {
+        if (i < u->text_len && is_hi(u->text[i - 1]) && is_lo(u->text[i])) continue;
         int32_t d = iabs32(u->stops[i] - rel);
         if (d < best_d) { best = i; best_d = d; }
     }
@@ -3186,7 +3246,18 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         case WM_APP_QUIT:
-            DestroyWindow(hwnd);
+            ui_quit(u);
+            return 0;
+        case WM_APP_CAP_KEY:
+            if (u->capturing_hk && u->cap_setting == SET_HK_OPEN) {
+                u->cap_win_vk = 0;
+                char raw[64];
+                if (format_hotkey_raw((uint32_t)lp, (uint32_t)wp, raw, sizeof(raw))) {
+                    ui_commit_hotkey_capture(u, raw);
+                } else {
+                    MessageBeep(MB_ICONWARNING);
+                }
+            }
             return 0;
         case WM_APP_INDEXED:
             if (!u->indexed_once) {
@@ -3208,12 +3279,15 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_APPS_READY:
             u->helper_running = false;
             if (wp != 0) {
-                ui_load_newest_apps(u);
+                if (u->pending_apps_path) ui_load_apps_path(u, u->pending_apps_path, true);
+                else ui_load_newest_apps(u);
                 if (u->visible && u->page == PAGE_SEARCH) {
                     ui_refresh(u, false);
                     ui_redraw(u);
                 }
             }
+            free(u->pending_apps_path);
+            u->pending_apps_path = NULL;
             if (!u->visible && u->cfg.trim_memory) ui_trim(u);
             return 0;
         case WM_APP_PICK_DONE:
@@ -3301,6 +3375,8 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 HANDLE himc = g_ime.get_ctx(hwnd);
                 if (himc) {
                     if ((lp & LY_GCS_RESULTSTR) != 0) {
+                        bool had_comp = (u->ime_comp_len > 0);
+                        bool inserted = false;
                         u->ime_comp_len = 0;
                         u->ime_comp[0] = 0;
                         u->ime_comp_w = 0;
@@ -3309,9 +3385,16 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             uint16_t *buf = (uint16_t *)malloc((size_t)bytes + 2);
                             if (buf) {
                                 LONG got = g_ime.get_comp(himc, LY_GCS_RESULTSTR, buf, (DWORD)bytes);
-                                if (got > 0) ui_insert(u, buf, (size_t)got / 2);
+                                if (got > 0) {
+                                    ui_insert(u, buf, (size_t)got / 2);
+                                    inserted = true;
+                                }
                                 free(buf);
                             }
+                        }
+                        if (had_comp && !inserted && (lp & LY_GCS_COMPSTR) == 0) {
+                            ui_fix_scroll(u);
+                            ui_redraw_range(u, 0, u->m.input_h);
                         }
                     }
                     if ((lp & LY_GCS_COMPSTR) != 0) {
@@ -3407,8 +3490,10 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ui_cancel_capture(u);
                 ui_refresh(u, false);
                 ui_redraw(u);
+                return 0;
             }
             if (y < u->m.input_h) {
+                if (u->ime_comp_len > 0) ime_cancel(u);
                 size_t p = ui_caret_from_x(u, x);
                 ui_move_caret(u, p, key_down(VK_SHIFT));
                 u->drag_text = true;
@@ -3419,23 +3504,31 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     size_t old = u->sel;
                     u->sel = (size_t)i;
                     u->press_row = i;
+                    u->row_captured = true;
+                    SetCapture(hwnd);
                     ui_redraw_sel_change(u, old, u->sel, u->scroll_top);
                 }
             }
             return 0;
         }
         case WM_LBUTTONUP: {
-            if (u->drag_text) {
-                u->drag_text = false;
-                ReleaseCapture();
-            }
             int32_t y = (int32_t)(int16_t)((lp >> 16) & 0xFFFF);
             int32_t p = u->press_row;
             u->press_row = -1;
+            if (u->drag_text || u->row_captured) {
+                u->drag_text = false;
+                u->row_captured = false;
+                ReleaseCapture();
+            }
             int32_t i = ui_logical_row_at(u, y);
             if (p >= 0 && p == i) ui_activate(u, (size_t)i, false);
             return 0;
         }
+        case WM_CAPTURECHANGED:
+            u->drag_text = false;
+            u->row_captured = false;
+            u->press_row = -1;
+            return 0;
         case WM_TIMER:
             if (wp == TIMER_CARET) {
                 u->caret_on = !u->caret_on;
@@ -3460,7 +3553,7 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             ui_set_monitor_metrics(u, wa, (uint32_t)(wp & 0xFFFFu));
             if (u->visible) {
                 if (!u->has_fonts) ui_rebuild_fonts(u);
-                ui_layout(u);
+                ui_refresh(u, false);
                 ui_reposition(u);
                 ui_redraw(u);
             }
@@ -3470,6 +3563,7 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!u->picker_open) ui_hide_with(u, true, NULL);
             return 0;
         case WM_DESTROY:
+            hotkey_uninstall(hwnd);
             PostQuitMessage(0);
             return 0;
         default:
@@ -3604,6 +3698,7 @@ void ui_run(int start_mode) {
     ui_surfaces_free(u);
     indexer_destroy(u->indexer);
     apps_cache_free(u->apps);
+    free(u->pending_apps_path);
     history_free(&u->history);
     favorites_free(&u->favorites);
     result_list_free(&u->items);

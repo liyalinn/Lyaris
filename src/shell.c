@@ -81,6 +81,7 @@ static int load_api(void) {
 typedef struct { uint8_t *p; size_t len, cap; } Buf;
 
 static int buf_push(Buf *b, const void *data, size_t n) {
+    if (n == 0) return 1;
     if (b->len + n > b->cap) {
         size_t nc = b->cap ? b->cap * 2 : 4096;
         while (nc < b->len + n) nc *= 2;
@@ -94,12 +95,13 @@ static int buf_push(Buf *b, const void *data, size_t n) {
     return 1;
 }
 
-static uint32_t str_push(Buf *pool, const wchar_t *s, uint32_t *len_out) {
+static int str_push(Buf *pool, const wchar_t *s, uint32_t *off_out, uint32_t *len_out) {
     uint32_t off = (uint32_t)(pool->len / 2);
     uint32_t n = (uint32_t)wcslen(s);
-    buf_push(pool, s, n * 2);
+    if (!buf_push(pool, s, (size_t)n * 2)) return 0;
+    *off_out = off;
     *len_out = n;
-    return off;
+    return 1;
 }
 
 static void resample(const uint32_t *src, int sw, int sh, uint32_t *dst, int size) {
@@ -136,12 +138,16 @@ static void resample(const uint32_t *src, int sw, int sh, uint32_t *dst, int siz
     }
 }
 
-static void fix_alpha(uint32_t *px, size_t n, const uint32_t *mask_px) {
-    int any_alpha = 0, straight = 0;
+static void fix_alpha(uint32_t *px, size_t n, const uint32_t *mask_px, int assume_straight) {
+    int any_alpha = 0, straight = assume_straight ? 1 : 0;
     for (size_t i = 0; i < n; i++) {
         uint32_t a = px[i] >> 24;
         if (a) any_alpha = 1;
-        if (((px[i] >> 16) & 255) > a || ((px[i] >> 8) & 255) > a || (px[i] & 255) > a) straight = 1;
+        if (!straight && (((px[i] >> 16) & 255) > a + 2 ||
+                          ((px[i] >> 8) & 255) > a + 2 ||
+                          (px[i] & 255) > a + 2)) {
+            straight = 1;
+        }
     }
     if (!any_alpha) {
         for (size_t i = 0; i < n; i++) {
@@ -156,6 +162,17 @@ static void fix_alpha(uint32_t *px, size_t n, const uint32_t *mask_px) {
             uint32_t r = (((px[i] >> 16) & 255) * a + 127) / 255;
             uint32_t g = (((px[i] >> 8) & 255) * a + 127) / 255;
             uint32_t b = ((px[i] & 255) * a + 127) / 255;
+            px[i] = (a << 24) | (r << 16) | (g << 8) | b;
+        }
+    } else {
+        for (size_t i = 0; i < n; i++) {
+            uint32_t a = px[i] >> 24;
+            uint32_t r = (px[i] >> 16) & 255;
+            uint32_t g = (px[i] >> 8) & 255;
+            uint32_t b = px[i] & 255;
+            if (r > a) r = a;
+            if (g > a) g = a;
+            if (b > a) b = a;
             px[i] = (a << 24) | (r << 16) | (g << 8) | b;
         }
     }
@@ -202,8 +219,23 @@ static int push_hicon(Buf *icons, HICON hi, int size, uint32_t *idx_out) {
     uint32_t *px = ii.hbmColor ? bitmap_pixels(ii.hbmColor, &w, &h) : NULL;
     uint32_t *mask = ii.hbmMask ? bitmap_pixels(ii.hbmMask, &mw, &mh) : NULL;
     if (px) {
-        fix_alpha(px, (size_t)w * h, (mask && mw == w && mh >= h) ? mask : NULL);
+        fix_alpha(px, (size_t)w * h, (mask && mw == w && mh >= h) ? mask : NULL, 1);
         ok = push_icon_pixels(icons, px, w, h, size, idx_out);
+    } else if (mask && mw > 0 && mh >= 2 && (mh & 1) == 0) {
+        w = mw;
+        h = mh / 2;
+        px = (uint32_t *)malloc((size_t)w * h * 4);
+        if (px) {
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    int and_bit = (mask[(size_t)y * w + x] & 0xFFFFFFu) != 0;
+                    int xor_bit = (mask[(size_t)(y + h) * w + x] & 0xFFFFFFu) != 0;
+                    if (!and_bit) px[(size_t)y * w + x] = xor_bit ? 0xFFFFFFFFu : 0xFF000000u;
+                    else px[(size_t)y * w + x] = xor_bit ? 0xFFFFFFFFu : 0u;
+                }
+            }
+            ok = push_icon_pixels(icons, px, w, h, size, idx_out);
+        }
     }
     free(px);
     free(mask);
@@ -287,37 +319,40 @@ static void enum_shell_folder(const GUID *folder_id, const wchar_t *prefix, int 
                 name[0] && parse[0] && (!apply_skip || !skip_app(name, parse))) {
                 AppRec r;
                 r.icon = NO_ICON;
-                r.name_off = str_push(pool, name, &r.name_len);
+                int str_ok = str_push(pool, name, &r.name_off, &r.name_len);
 
                 size_t l = wcslen(parse);
-                wchar_t *full = (wchar_t *)malloc((plen + l + 1) * sizeof(wchar_t));
-                if (full) {
-                    memcpy(full, prefix, plen * sizeof(wchar_t));
-                    memcpy(full + plen, parse, (l + 1) * sizeof(wchar_t));
-                    r.launch_off = str_push(pool, full, &r.launch_len);
-                    free(full);
-                } else {
-                    r.launch_off = str_push(pool, parse, &r.launch_len);
+                wchar_t *full = str_ok ? (wchar_t *)malloc((plen + l + 1) * sizeof(wchar_t)) : NULL;
+                if (str_ok) {
+                    if (full) {
+                        memcpy(full, prefix, plen * sizeof(wchar_t));
+                        memcpy(full + plen, parse, (l + 1) * sizeof(wchar_t));
+                        str_ok = str_push(pool, full, &r.launch_off, &r.launch_len);
+                        free(full);
+                    } else {
+                        str_ok = str_push(pool, parse, &r.launch_off, &r.launch_len);
+                    }
                 }
 
-                IShellItemImageFactory *fac = NULL;
-                if (SUCCEEDED(IShellItem_QueryInterface(it, &kIID_IShellItemImageFactory, (void **)&fac))) {
-                    SIZE sz = {icon_px, icon_px};
-                    HBITMAP hbm = NULL;
-                    if (SUCCEEDED(IShellItemImageFactory_GetImage(fac, sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hbm)) && hbm) {
-                        int w = 0, h = 0;
-                        uint32_t *px = bitmap_pixels(hbm, &w, &h);
-                        if (px) {
-                            fix_alpha(px, (size_t)w * h, NULL);
-                            if (!push_icon_pixels(icons, px, w, h, icon_px, &r.icon)) r.icon = NO_ICON;
-                            free(px);
+                if (str_ok) {
+                    IShellItemImageFactory *fac = NULL;
+                    if (SUCCEEDED(IShellItem_QueryInterface(it, &kIID_IShellItemImageFactory, (void **)&fac))) {
+                        SIZE sz = {icon_px, icon_px};
+                        HBITMAP hbm = NULL;
+                        if (SUCCEEDED(IShellItemImageFactory_GetImage(fac, sz, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hbm)) && hbm) {
+                            int w = 0, h = 0;
+                            uint32_t *px = bitmap_pixels(hbm, &w, &h);
+                            if (px) {
+                                fix_alpha(px, (size_t)w * h, NULL, 0);
+                                if (!push_icon_pixels(icons, px, w, h, icon_px, &r.icon)) r.icon = NO_ICON;
+                                free(px);
+                            }
+                            DeleteObject(hbm);
                         }
-                        DeleteObject(hbm);
+                        IShellItemImageFactory_Release(fac);
                     }
-                    IShellItemImageFactory_Release(fac);
+                    if (buf_push(apps, &r, sizeof r)) (*n_apps)++;
                 }
-                buf_push(apps, &r, sizeof r);
-                (*n_apps)++;
             }
             if (name) api.CoTaskMemFree(name);
             if (parse) api.CoTaskMemFree(parse);
@@ -345,14 +380,10 @@ int32_t sh_build_apps_cache(const uint16_t *out_path_u, int32_t icon_px, const u
     if (il) {
         ExtRec e;
         if (ext_icon(&icons, il, L"folder", FILE_ATTRIBUTE_DIRECTORY, icon_px, &e.icon)) {
-            e.ext_off = str_push(&pool, L"/", &e.ext_len);
-            buf_push(&extrecs, &e, sizeof e);
-            n_exts++;
+            if (str_push(&pool, L"/", &e.ext_off, &e.ext_len) && buf_push(&extrecs, &e, sizeof e)) n_exts++;
         }
         if (ext_icon(&icons, il, L"file", FILE_ATTRIBUTE_NORMAL, icon_px, &e.icon)) {
-            e.ext_off = str_push(&pool, L"", &e.ext_len);
-            buf_push(&extrecs, &e, sizeof e);
-            n_exts++;
+            if (str_push(&pool, L"", &e.ext_off, &e.ext_len) && buf_push(&extrecs, &e, sizeof e)) n_exts++;
         }
         const wchar_t *p = exts ? exts : L"";
         while (*p) {
@@ -365,15 +396,16 @@ int32_t sh_build_apps_cache(const uint16_t *out_path_u, int32_t icon_px, const u
             memcpy(probe + 2, st, n * 2);
             probe[2 + n] = 0;
             if (ext_icon(&icons, il, probe, FILE_ATTRIBUTE_NORMAL, icon_px, &e.icon)) {
-                e.ext_off = str_push(&pool, probe + 2, &e.ext_len);
-                buf_push(&extrecs, &e, sizeof e);
-                n_exts++;
+                if (str_push(&pool, probe + 2, &e.ext_off, &e.ext_len) && buf_push(&extrecs, &e, sizeof e)) n_exts++;
             }
         }
         il->lpVtbl->Release(il);
     }
 
-    while (pool.len % 4) buf_push(&pool, "\0", 1);
+    int pad_ok = 1;
+    while (pool.len % 4) {
+        if (!buf_push(&pool, "\0", 1)) { pad_ok = 0; break; }
+    }
 
     uint32_t hdr[8];
     uint32_t hdr_size = sizeof hdr;
@@ -389,28 +421,30 @@ int32_t sh_build_apps_cache(const uint16_t *out_path_u, int32_t icon_px, const u
     hdr[7] = (uint32_t)(icons.len / ((size_t)icon_px * icon_px * 4));
 
     int ok = 0;
-    HANDLE f = CreateFileW(out_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f != INVALID_HANDLE_VALUE) {
-        DWORD wr;
-        ok = WriteFile(f, hdr, hdr_size, &wr, NULL) &&
-             (!apps.len || WriteFile(f, apps.p, (DWORD)apps.len, &wr, NULL)) &&
-             (!extrecs.len || WriteFile(f, extrecs.p, (DWORD)extrecs.len, &wr, NULL)) &&
-             (!pool.len || WriteFile(f, pool.p, (DWORD)pool.len, &wr, NULL)) &&
-             (!icons.len || WriteFile(f, icons.p, (DWORD)icons.len, &wr, NULL));
-        CloseHandle(f);
-        if (!ok) DeleteFileW(out_path);
+    if (pad_ok && n_apps > 0) {
+        HANDLE f = CreateFileW(out_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD wr;
+            ok = WriteFile(f, hdr, hdr_size, &wr, NULL) &&
+                 (!apps.len || WriteFile(f, apps.p, (DWORD)apps.len, &wr, NULL)) &&
+                 (!extrecs.len || WriteFile(f, extrecs.p, (DWORD)extrecs.len, &wr, NULL)) &&
+                 (!pool.len || WriteFile(f, pool.p, (DWORD)pool.len, &wr, NULL)) &&
+                 (!icons.len || WriteFile(f, icons.p, (DWORD)icons.len, &wr, NULL));
+            CloseHandle(f);
+            if (!ok) DeleteFileW(out_path);
+        }
     }
     free(apps.p);
     free(extrecs.p);
     free(pool.p);
     free(icons.p);
     api.CoUninitialize();
-    return ok && n_apps > 0;
+    return ok;
 }
 
 int32_t sh_open(const uint16_t *target, const uint16_t *verb) {
     if (!load_api() || !api.ShellExecuteExW) return 0;
-    api.CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    HRESULT co = api.CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     SHELLEXECUTEINFOW sei;
     memset(&sei, 0, sizeof sei);
     sei.cbSize = sizeof sei;
@@ -419,7 +453,7 @@ int32_t sh_open(const uint16_t *target, const uint16_t *verb) {
     sei.lpFile = (LPCWSTR)target;
     sei.nShow = SW_SHOWNORMAL;
     BOOL ok = api.ShellExecuteExW(&sei);
-    api.CoUninitialize();
+    if (SUCCEEDED(co)) api.CoUninitialize();
     return ok ? 1 : 0;
 }
 
@@ -445,17 +479,20 @@ int32_t sh_run(const uint16_t *cmdline_u, const uint16_t *verb_u) {
         memcpy(params + 4, raw, rl * sizeof(wchar_t));
         params[4 + rl] = L'"';
         params[5 + rl] = 0;
-        api.CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        WBuf cmd_path = {0};
+        const wchar_t *cmd_exe = sys_tool_path(L"cmd.exe", &cmd_path) ? (const wchar_t *)cmd_path.data : L"cmd.exe";
+        HRESULT co = api.CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         SHELLEXECUTEINFOW sei;
         memset(&sei, 0, sizeof sei);
         sei.cbSize = sizeof sei;
         sei.fMask = SEE_MASK_NOASYNC;
         sei.lpVerb = (verb_u && verb_u[0]) ? (LPCWSTR)verb_u : NULL;
-        sei.lpFile = L"cmd.exe";
+        sei.lpFile = cmd_exe;
         sei.lpParameters = params;
         sei.nShow = hidden ? SW_HIDE : SW_SHOWNORMAL;
         BOOL ok = api.ShellExecuteExW(&sei);
-        api.CoUninitialize();
+        if (SUCCEEDED(co)) api.CoUninitialize();
+        wb_free(&cmd_path);
         return ok ? 1 : 0;
     }
     wchar_t expanded[2048];
@@ -514,7 +551,7 @@ int32_t sh_run(const uint16_t *cmdline_u, const uint16_t *verb_u) {
         if (*sp) params = sp;
     }
 
-    api.CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    HRESULT co = api.CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     SHELLEXECUTEINFOW sei;
     memset(&sei, 0, sizeof sei);
     sei.cbSize = sizeof sei;
@@ -524,13 +561,13 @@ int32_t sh_run(const uint16_t *cmdline_u, const uint16_t *verb_u) {
     sei.lpParameters = params;
     sei.nShow = hidden ? SW_HIDE : SW_SHOWNORMAL;
     BOOL ok = api.ShellExecuteExW(&sei);
-    api.CoUninitialize();
+    if (SUCCEEDED(co)) api.CoUninitialize();
     return ok ? 1 : 0;
 }
 
 int32_t sh_run_elevated_wait(const uint16_t *exe_u, const uint16_t *params_u) {
     if (!exe_u || !exe_u[0] || !load_api() || !api.ShellExecuteExW) return 0;
-    api.CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    HRESULT co = api.CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     SHELLEXECUTEINFOW sei;
     memset(&sei, 0, sizeof sei);
     sei.cbSize = sizeof sei;
@@ -550,7 +587,7 @@ int32_t sh_run_elevated_wait(const uint16_t *exe_u, const uint16_t *params_u) {
             ok = 1;
         }
     }
-    api.CoUninitialize();
+    if (SUCCEEDED(co)) api.CoUninitialize();
     return ok;
 }
 
@@ -558,17 +595,26 @@ int32_t sh_reveal(const uint16_t *target_u) {
     if (!load_api() || !api.ShellExecuteExW) return 0;
     const wchar_t *raw = (const wchar_t *)target_u;
     while (*raw == L' ' || *raw == L'\t') raw++;
-    if (*raw == L'@' || *raw == L'>') {
+    if (*raw == L'@') {
         raw++;
         while (*raw == L' ' || *raw == L'\t') raw++;
     }
-    wchar_t expanded[2048];
-    DWORD n = ExpandEnvironmentStringsW(raw, expanded, 2048);
-    const wchar_t *s = (n > 0 && n < 2048) ? expanded : raw;
-    while (*s == L' ' || *s == L'\t') s++;
-    if (!*s) return 0;
+    if (*raw == L'>') {
+        raw++;
+        while (*raw == L' ' || *raw == L'\t') raw++;
+    }
+    if (!*raw) return 0;
 
-    api.CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    wchar_t expanded[2048];
+    const wchar_t *s = raw;
+    if (GetFileAttributesW(raw) == INVALID_FILE_ATTRIBUTES) {
+        DWORD n = ExpandEnvironmentStringsW(raw, expanded, 2048);
+        if (n > 0 && n < 2048) s = expanded;
+        while (*s == L' ' || *s == L'\t') s++;
+        if (!*s) return 0;
+    }
+
+    HRESULT co = api.CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     wchar_t path[2048];
     path[0] = 0;
 
@@ -587,8 +633,8 @@ int32_t sh_reveal(const uint16_t *target_u) {
                     if (SUCCEEDED(IShellItem2_GetString(si2, &kPKEY_AppUserModel_PackageInstallPath, &p)) && p && p[0]) {
                         wcsncpy(path, p, 2047);
                         path[2047] = 0;
-                        api.CoTaskMemFree(p);
                     }
+                    if (p) api.CoTaskMemFree(p);
                 }
                 IShellItem2_Release(si2);
             }
@@ -612,8 +658,27 @@ int32_t sh_reveal(const uint16_t *target_u) {
             memcpy(tok, s + 1, len * 2);
             tok[len] = 0;
         } else {
-            const wchar_t *sp = s;
-            while (*sp && *sp != L' ' && *sp != L'\t') sp++;
+            const wchar_t *found_sp = NULL;
+            const wchar_t *p = s;
+            while (*p) {
+                while (*p && *p != L' ' && *p != L'\t') p++;
+                if (!*p) break;
+                size_t cl = (size_t)(p - s);
+                if (cl > 0 && cl < 2048) {
+                    memcpy(tok, s, cl * 2);
+                    tok[cl] = 0;
+                    DWORD ca = GetFileAttributesW(tok);
+                    if (ca != INVALID_FILE_ATTRIBUTES && (ca & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                        found_sp = p;
+                    }
+                }
+                while (*p == L' ' || *p == L'\t') p++;
+            }
+            const wchar_t *sp = found_sp;
+            if (!sp) {
+                sp = s;
+                while (*sp && *sp != L' ' && *sp != L'\t') sp++;
+            }
             size_t len = (size_t)(sp - s);
             if (len >= 2048) len = 2047;
             memcpy(tok, s, len * 2);
@@ -636,17 +701,29 @@ int32_t sh_reveal(const uint16_t *target_u) {
             memcpy(params + 9, path, plen * 2);
             params[9 + plen] = L'"';
             params[10 + plen] = 0;
+            wchar_t win_dir[MAX_PATH * 2];
+            WBuf exp_path = {0};
+            const wchar_t *exp_exe = L"explorer.exe";
+            UINT wn = GetWindowsDirectoryW(win_dir, (UINT)(sizeof(win_dir) / sizeof(win_dir[0])));
+            if (wn > 0 && wn < sizeof(win_dir) / sizeof(win_dir[0])) {
+                while (wn > 0 && win_dir[wn - 1] == L'\\') wn--;
+                if (wb_push_slice(&exp_path, (const uint16_t *)win_dir, wn) &&
+                    wb_push_wstr(&exp_path, L"\\explorer.exe")) {
+                    exp_exe = (const wchar_t *)exp_path.data;
+                }
+            }
             SHELLEXECUTEINFOW sei;
             memset(&sei, 0, sizeof sei);
             sei.cbSize = sizeof sei;
             sei.fMask = SEE_MASK_NOASYNC;
-            sei.lpFile = L"explorer.exe";
+            sei.lpFile = exp_exe;
             sei.lpParameters = params;
             sei.nShow = SW_SHOWNORMAL;
             ok = api.ShellExecuteExW(&sei);
+            wb_free(&exp_path);
         }
     }
-    api.CoUninitialize();
+    if (SUCCEEDED(co)) api.CoUninitialize();
     return ok ? 1 : 0;
 }
 
@@ -772,7 +849,7 @@ int32_t sh_taskbar_start_btn(const uint16_t *dll_path_u, int32_t hide) {
         conn[pos] = 0;
 
         hr = fn(conn, pid, L"", dll_path, kCLSID_LyarisTb, init_data);
-        if (SUCCEEDED(hr)) break;
+        if (SUCCEEDED(hr) || hr == E_ABORT) { hr = S_OK; break; }
         if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) {
             Sleep(300);
         }
@@ -835,19 +912,28 @@ int helper_taskbar(int argc, wchar_t **argv) {
             bb_push_byte(&decoded, b);
         }
     }
+    if (decoded.len != kTaskbarDllLen) {
+        bb_free(&decoded);
+        wb_free(&dll);
+        return 1;
+    }
     ByteBuf cur = {0};
-    bool same = decoded.len == kTaskbarDllLen &&
-                read_file_all((const wchar_t *)dll.data, &cur) &&
+    bool same = read_file_all((const wchar_t *)dll.data, &cur) &&
                 cur.len == decoded.len &&
                 memcmp(cur.data, decoded.data, decoded.len) == 0;
     bb_free(&cur);
-    if (!same && decoded.len == kTaskbarDllLen) {
-        HANDLE f = CreateFileW((const wchar_t *)dll.data, GENERIC_WRITE, 0, NULL,
-                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (f != INVALID_HANDLE_VALUE) {
-            DWORD wr = 0;
-            WriteFile(f, decoded.data, (DWORD)decoded.len, &wr, NULL);
-            CloseHandle(f);
+    if (!same) {
+        if (!write_file_atomic((const wchar_t *)dll.data, decoded.data, decoded.len)) {
+            ByteBuf cur2 = {0};
+            same = read_file_all((const wchar_t *)dll.data, &cur2) &&
+                   cur2.len == decoded.len &&
+                   memcmp(cur2.data, decoded.data, decoded.len) == 0;
+            bb_free(&cur2);
+            if (!same) {
+                bb_free(&decoded);
+                wb_free(&dll);
+                return 1;
+            }
         }
     }
     bb_free(&decoded);

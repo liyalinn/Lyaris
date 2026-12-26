@@ -264,14 +264,17 @@ bool apps_new_cache_path(WBuf *out) {
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
     uint64_t ticks = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    static uint64_t last_ticks = 0;
+    if (ticks <= last_ticks) ticks = last_ticks + 1ULL;
+    last_ticks = ticks;
     wchar_t num[24];
     fmt_u64_w(num, ticks, 20);
-    wb_push_slice(out, dir.data, dir.len);
-    wb_push_wstr(out, L"\\apps-");
-    wb_push_wstr(out, num);
-    wb_push_wstr(out, L".bin");
+    bool ok = wb_push_slice(out, dir.data, dir.len) &&
+              wb_push_wstr(out, L"\\apps-") &&
+              wb_push_wstr(out, num) &&
+              wb_push_wstr(out, L".bin");
     wb_free(&dir);
-    return true;
+    return ok;
 }
 
 static const char kBaseExts[] =
@@ -877,6 +880,10 @@ Indexer *indexer_spawn(HWND notify_hwnd, const Config *cfg) {
         for (size_t i = 0; i < init->n_extra; i++) free(init->extra_roots[i]);
         free(init->extra_roots);
         free(init);
+        CloseHandle(ix->rescan_evt);
+        CloseHandle(ix->stop_evt);
+        free(ix);
+        return NULL;
     }
     return ix;
 }
@@ -958,17 +965,19 @@ static void history_rebuild_names(History *h) {
 
     NameSlice *tmp = (NameSlice *)malloc(h->n_recs * sizeof(NameSlice));
     if (!tmp) return;
+    size_t nt = 0;
     for (size_t i = 0; i < h->n_recs; i++) {
         size_t nlen = 0;
         const uint8_t *nm = last_component(h->pool.data + h->recs[i].off, h->recs[i].len, &nlen);
         uint32_t off = (uint32_t)h->name_pool.len;
-        bb_push_bytes(&h->name_pool, nm, nlen);
-        tmp[i] = (NameSlice){ off, (uint16_t)nlen };
+        if (!bb_push_bytes(&h->name_pool, nm, nlen)) break;
+        tmp[nt++] = (NameSlice){ off, (uint16_t)nlen };
     }
+    if (nt == 0) { free(tmp); return; }
     g_name_sort_pool = &h->name_pool;
-    qsort(tmp, h->n_recs, sizeof(NameSlice), cmp_name_slice);
+    qsort(tmp, nt, sizeof(NameSlice), cmp_name_slice);
     size_t u = 1;
-    for (size_t i = 1; i < h->n_recs; i++) {
+    for (size_t i = 1; i < nt; i++) {
         if (cmp_name_slice(&tmp[i], &tmp[u - 1]) != 0) tmp[u++] = tmp[i];
     }
     h->name_offs = (uint32_t *)malloc(u * sizeof(uint32_t));
@@ -1022,7 +1031,7 @@ void history_load(History *h) {
                             h->cap_recs = nc;
                         }
                         uint32_t off = (uint32_t)h->pool.len;
-                        bb_push_bytes(&h->pool, t2 + 1, kl);
+                        if (!bb_push_bytes(&h->pool, t2 + 1, kl)) break;
                         h->recs[h->n_recs++] = (HistRec){ off, (uint16_t)kl, cnt, ts };
                     }
                 }
@@ -1157,11 +1166,11 @@ void history_bump(History *h, const uint16_t *target, size_t len) {
             h->recs = nr;
             h->cap_recs = nc;
         }
+        uint32_t off = (uint32_t)h->pool.len;
+        if (!bb_push_bytes(&h->pool, kb.data, kb.len)) { bb_free(&kb); return; }
         if (idx < h->n_recs) {
             memmove(&h->recs[idx + 1], &h->recs[idx], (h->n_recs - idx) * sizeof(HistRec));
         }
-        uint32_t off = (uint32_t)h->pool.len;
-        bb_push_bytes(&h->pool, kb.data, kb.len);
         h->recs[idx] = (HistRec){ off, (uint16_t)kb.len, 1, now };
         h->n_recs++;
         history_rebuild_names(h);
@@ -1180,19 +1189,27 @@ void history_bump(History *h, const uint16_t *target, size_t len) {
             for (size_t i = 0; i < dn; i++) drop[ev[i].idx] = true;
             ByteBuf new_pool = {0};
             size_t w = 0;
+            bool ok_ev = true;
             for (size_t i = 0; i < h->n_recs; i++) {
                 if (!drop[i]) {
                     uint32_t off = (uint32_t)new_pool.len;
-                    bb_push_bytes(&new_pool, h->pool.data + h->recs[i].off, h->recs[i].len);
+                    if (!bb_push_bytes(&new_pool, h->pool.data + h->recs[i].off, h->recs[i].len)) {
+                        ok_ev = false;
+                        break;
+                    }
                     h->recs[w] = h->recs[i];
                     h->recs[w].off = off;
                     w++;
                 }
             }
-            h->n_recs = w;
-            bb_free(&h->pool);
-            h->pool = new_pool;
-            history_rebuild_names(h);
+            if (ok_ev) {
+                h->n_recs = w;
+                bb_free(&h->pool);
+                h->pool = new_pool;
+                history_rebuild_names(h);
+            } else {
+                bb_free(&new_pool);
+            }
         }
         free(ev);
         free(drop);
@@ -1247,7 +1264,7 @@ static void favorites_push_raw(Favorites *f, FavKind kind, const uint8_t *raw, s
         f->cap_items = nc;
     }
     uint32_t off = (uint32_t)f->pool.len;
-    bb_push_bytes(&f->pool, raw, rlen);
+    if (!bb_push_bytes(&f->pool, raw, rlen)) return;
     f->items[f->n_items++] = (FavRec){ kind, off, (uint32_t)rlen };
 }
 
