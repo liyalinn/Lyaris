@@ -29,6 +29,13 @@
 #define LY_DWMSBT_MAINWINDOW               2
 #define LY_DWMSBT_TRANSIENTWINDOW          3
 #define LY_DPI_CTX_PM_V2                   ((HANDLE)(intptr_t)-4)
+#define LY_GCS_COMPSTR                     0x0008u
+#define LY_GCS_RESULTSTR                   0x0800u
+#define LY_CFS_POINT                       0x0002u
+#define LY_CFS_EXCLUDE                     0x0080u
+#define LY_NI_COMPOSITIONSTR               0x0015u
+#define LY_CPS_CANCEL                      0x0004u
+#define MAX_IME_COMP                       128
 
 typedef struct {
     float s;
@@ -95,6 +102,52 @@ typedef struct {
 typedef BOOL(WINAPI *PFN_Swca)(HWND, WindowCompositionAttribData *);
 typedef BOOL(WINAPI *PFN_SetDpiCtx)(HANDLE);
 typedef UINT(WINAPI *PFN_GetDpiForWin)(HWND);
+
+typedef struct {
+    DWORD dwStyle;
+    POINT ptCurrentPos;
+    RECT rcArea;
+} LyCompForm;
+
+typedef struct {
+    DWORD dwIndex;
+    DWORD dwStyle;
+    POINT ptCurrentPos;
+    RECT rcArea;
+} LyCandForm;
+
+typedef HANDLE(WINAPI *PFN_ImmGetCtx)(HWND);
+typedef BOOL(WINAPI *PFN_ImmRelCtx)(HWND, HANDLE);
+typedef LONG(WINAPI *PFN_ImmGetCompStrW)(HANDLE, DWORD, LPVOID, DWORD);
+typedef BOOL(WINAPI *PFN_ImmSetCompWin)(HANDLE, LyCompForm *);
+typedef BOOL(WINAPI *PFN_ImmSetCandWin)(HANDLE, LyCandForm *);
+typedef BOOL(WINAPI *PFN_ImmNotifyIme)(HANDLE, DWORD, DWORD, DWORD);
+
+static struct {
+    bool tried;
+    PFN_ImmGetCtx get_ctx;
+    PFN_ImmRelCtx rel_ctx;
+    PFN_ImmGetCompStrW get_comp;
+    PFN_ImmSetCompWin set_comp_win;
+    PFN_ImmSetCandWin set_cand_win;
+    PFN_ImmNotifyIme notify;
+} g_ime;
+
+static bool ime_load(void) {
+    if (!g_ime.tried) {
+        g_ime.tried = true;
+        HMODULE m = LoadLibraryW(L"imm32.dll");
+        if (m) {
+            g_ime.get_ctx = (PFN_ImmGetCtx)(void *)GetProcAddress(m, "ImmGetContext");
+            g_ime.rel_ctx = (PFN_ImmRelCtx)(void *)GetProcAddress(m, "ImmReleaseContext");
+            g_ime.get_comp = (PFN_ImmGetCompStrW)(void *)GetProcAddress(m, "ImmGetCompositionStringW");
+            g_ime.set_comp_win = (PFN_ImmSetCompWin)(void *)GetProcAddress(m, "ImmSetCompositionWindow");
+            g_ime.set_cand_win = (PFN_ImmSetCandWin)(void *)GetProcAddress(m, "ImmSetCandidateWindow");
+            g_ime.notify = (PFN_ImmNotifyIme)(void *)GetProcAddress(m, "ImmNotifyIME");
+        }
+    }
+    return g_ime.get_ctx && g_ime.rel_ctx && g_ime.get_comp;
+}
 
 static bool set_acrylic_glass(HWND hwnd, bool enable, uint32_t abgr_tint) {
     static PFN_Swca swca = NULL;
@@ -371,6 +424,9 @@ typedef struct {
 
     uint16_t text[MAX_TEXT + 1];
     size_t text_len;
+    uint16_t ime_comp[MAX_IME_COMP + 1];
+    size_t ime_comp_len;
+    int32_t ime_comp_w;
     int32_t stops[MAX_TEXT + 1];
     size_t caret;
     size_t anchor;
@@ -1097,7 +1153,7 @@ static void ui_draw(const Ui *u, rs_surface *dst, int32_t off, int32_t bh) {
                      m_px(m, 14.0f), 0, m_px(m, 28.0f), m->input_h, c->accent, DT_CENTER, false, 0, 0);
         int32_t tx = m->text_x;
         int32_t right = m->w - m_px(m, 18.0f);
-        if (u->text_len == 0) {
+        if (u->text_len == 0 && u->ime_comp_len == 0) {
             size_t plen = 0;
             const wchar_t *ph = ui_active_placeholder(u, &plen);
             if (plen > 0) {
@@ -1110,6 +1166,36 @@ static void ui_draw(const Ui *u, rs_surface *dst, int32_t off, int32_t bh) {
                 int32_t cw = m_round(1.5f * m->s);
                 if (cw < 1) cw = 1;
                 rs_fill_rect(dst, tx, ly - off, cw, line_h, c->accent);
+            }
+        } else if (u->ime_comp_len > 0) {
+            int32_t line_h = m_px(m, 30.0f);
+            int32_t ly = (m->input_h - line_h) / 2;
+            int32_t cx = tx + u->stops[u->caret] - u->scroll;
+            if (u->caret > 0) {
+                ui_draw_text(u, dst, off, f->input, u->text, u->caret,
+                             tx - u->scroll, 0, u->stops[u->caret] + m_px(m, 4.0f), m->input_h, c->text, 0, true, tx, right);
+            }
+            ui_draw_text(u, dst, off, f->input, u->ime_comp, u->ime_comp_len,
+                         cx, 0, u->ime_comp_w + m_px(m, 8.0f), m->input_h, c->text, 0, true, tx, right);
+            int32_t ux0 = cx < tx ? tx : cx;
+            int32_t ux1 = (cx + u->ime_comp_w) > right ? right : (cx + u->ime_comp_w);
+            if (ux1 > ux0) {
+                int32_t uh = m_round(1.5f * m->s);
+                if (uh < 1) uh = 1;
+                rs_fill_rect(dst, ux0, ly + line_h - off, ux1 - ux0, uh, c->accent);
+            }
+            if (u->caret < u->text_len) {
+                int32_t tail_w = u->stops[u->text_len] - u->stops[u->caret];
+                ui_draw_text(u, dst, off, f->input, u->text + u->caret, u->text_len - u->caret,
+                             cx + u->ime_comp_w, 0, tail_w + m_px(m, 8.0f), m->input_h, c->text, 0, true, tx, right);
+            }
+            if (u->caret_on && !u->capturing_hk) {
+                int32_t ccx = cx + u->ime_comp_w;
+                if (ccx >= tx && ccx <= right) {
+                    int32_t cw = m_round(1.5f * m->s);
+                    if (cw < 1) cw = 1;
+                    rs_fill_rect(dst, ccx, ly - off, cw, line_h, c->accent);
+                }
             }
         } else {
             int32_t tw = u->stops[u->text_len];
@@ -1471,9 +1557,58 @@ static UINT caret_blink_ms(void) {
     return t;
 }
 
+static void ime_cancel(Ui *u) {
+    if (u->ime_comp_len == 0 && !g_ime.tried) return;
+    u->ime_comp_len = 0;
+    u->ime_comp[0] = 0;
+    u->ime_comp_w = 0;
+    if (g_ime.get_ctx && g_ime.rel_ctx && g_ime.notify) {
+        HANDLE himc = g_ime.get_ctx(u->hwnd);
+        if (himc) {
+            g_ime.notify(himc, LY_NI_COMPOSITIONSTR, LY_CPS_CANCEL, 0);
+            g_ime.rel_ctx(u->hwnd, himc);
+        }
+    }
+}
+
+static void ime_position(Ui *u) {
+    if (!ime_load()) return;
+    HANDLE himc = g_ime.get_ctx(u->hwnd);
+    if (!himc) return;
+    int32_t right = u->m.w - m_px(&u->m, 18.0f);
+    int32_t cx = u->m.text_x + u->stops[u->caret] - u->scroll + u->ime_comp_w;
+    if (cx < u->m.text_x) cx = u->m.text_x;
+    if (cx > right) cx = right;
+    if (g_ime.set_comp_win) {
+        LyCompForm cf;
+        memset(&cf, 0, sizeof(cf));
+        cf.dwStyle = LY_CFS_POINT;
+        cf.ptCurrentPos.x = cx;
+        cf.ptCurrentPos.y = u->m.input_h;
+        g_ime.set_comp_win(himc, &cf);
+    }
+    if (g_ime.set_cand_win) {
+        LyCandForm cand;
+        memset(&cand, 0, sizeof(cand));
+        cand.dwIndex = 0;
+        cand.dwStyle = LY_CFS_EXCLUDE;
+        cand.ptCurrentPos.x = cx;
+        cand.ptCurrentPos.y = u->m.input_h;
+        cand.rcArea.left = cx;
+        cand.rcArea.top = 0;
+        cand.rcArea.right = cx + 2;
+        cand.rcArea.bottom = u->m.input_h;
+        g_ime.set_cand_win(himc, &cand);
+    }
+    g_ime.rel_ctx(u->hwnd, himc);
+}
+
 static void ui_clear_input(Ui *u) {
     u->text_len = 0;
     u->text[0] = 0;
+    u->ime_comp_len = 0;
+    u->ime_comp[0] = 0;
+    u->ime_comp_w = 0;
     u->stops[0] = 0;
     u->caret = 0;
     u->anchor = 0;
@@ -1604,6 +1739,7 @@ static void ui_hide_with(Ui *u, bool restore_prev, HWND next_fg) {
         search_hist_push(&u->search_hist, u->text, u->text_len);
     }
     ui_cancel_capture(u);
+    ime_cancel(u);
     u->visible = false;
     u->showing = false;
     u->hidden_tick = GetTickCount64();
@@ -2118,10 +2254,13 @@ static void ui_delete_selected_subitem(Ui *u) {
 static bool is_configure_target(const uint16_t *t, size_t len) {
     static const wchar_t kNew[] = L"lyaris:settings";
     static const wchar_t kOld[] = L"%APPDATA%\\Lyaris\\config.ini";
+    static const wchar_t kLoc[] = L"%LOCALAPPDATA%\\Lyaris\\config.ini";
     size_t nl = (sizeof(kNew) / sizeof(wchar_t)) - 1;
     size_t ol = (sizeof(kOld) / sizeof(wchar_t)) - 1;
+    size_t ll = (sizeof(kLoc) / sizeof(wchar_t)) - 1;
     return (len == nl && _wcsnicmp((const wchar_t *)t, kNew, nl) == 0) ||
-           (len == ol && _wcsnicmp((const wchar_t *)t, kOld, ol) == 0);
+           (len == ol && _wcsnicmp((const wchar_t *)t, kOld, ol) == 0) ||
+           (len == ll && _wcsnicmp((const wchar_t *)t, kLoc, ll) == 0);
 }
 
 static void ui_activate(Ui *u, size_t idx, bool as_admin) {
@@ -2668,6 +2807,69 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             {
                 uint16_t ch = (uint16_t)wp;
                 if (ch >= 0x20u && ch != 0x7Fu) ui_insert(u, &ch, 1);
+            }
+            return 0;
+        case WM_IME_STARTCOMPOSITION:
+            if (u->picker_open || u->capturing_hk) {
+                ime_cancel(u);
+                return 0;
+            }
+            if (ui_delete_sel(u)) ui_text_changed(u);
+            ime_position(u);
+            return 0;
+        case WM_IME_COMPOSITION:
+            if (u->picker_open || u->capturing_hk || !ime_load()) return 0;
+            {
+                HANDLE himc = g_ime.get_ctx(hwnd);
+                if (himc) {
+                    if ((lp & LY_GCS_RESULTSTR) != 0) {
+                        u->ime_comp_len = 0;
+                        u->ime_comp[0] = 0;
+                        u->ime_comp_w = 0;
+                        LONG bytes = g_ime.get_comp(himc, LY_GCS_RESULTSTR, NULL, 0);
+                        if (bytes > 0) {
+                            uint16_t *buf = (uint16_t *)malloc((size_t)bytes + 2);
+                            if (buf) {
+                                LONG got = g_ime.get_comp(himc, LY_GCS_RESULTSTR, buf, (DWORD)bytes);
+                                if (got > 0) ui_insert(u, buf, (size_t)got / 2);
+                                free(buf);
+                            }
+                        }
+                    }
+                    if ((lp & LY_GCS_COMPSTR) != 0) {
+                        LONG bytes = g_ime.get_comp(himc, LY_GCS_COMPSTR, NULL, 0);
+                        u->ime_comp_len = 0;
+                        u->ime_comp[0] = 0;
+                        u->ime_comp_w = 0;
+                        if (bytes > 0) {
+                            DWORD cap_bytes = (DWORD)(MAX_IME_COMP * sizeof(uint16_t));
+                            DWORD ask = (DWORD)bytes < cap_bytes ? (DWORD)bytes : cap_bytes;
+                            LONG got = g_ime.get_comp(himc, LY_GCS_COMPSTR, u->ime_comp, ask);
+                            if (got > 0) {
+                                u->ime_comp_len = (size_t)got / 2;
+                                u->ime_comp[u->ime_comp_len] = 0;
+                                if (u->has_fonts && u->mdc) {
+                                    HGDIOBJ old = SelectObject(u->mdc, u->fonts.input);
+                                    SIZE sz = {0, 0};
+                                    GetTextExtentPoint32W(u->mdc, (LPCWSTR)u->ime_comp, (int)u->ime_comp_len, &sz);
+                                    SelectObject(u->mdc, old);
+                                    u->ime_comp_w = sz.cx;
+                                }
+                            }
+                        }
+                        ime_position(u);
+                        ui_redraw_range(u, 0, u->m.input_h);
+                    }
+                    g_ime.rel_ctx(hwnd, himc);
+                }
+            }
+            return 0;
+        case WM_IME_ENDCOMPOSITION:
+            if (u->ime_comp_len > 0) {
+                u->ime_comp_len = 0;
+                u->ime_comp[0] = 0;
+                u->ime_comp_w = 0;
+                ui_redraw_range(u, 0, u->m.input_h);
             }
             return 0;
         case WM_SYSCHAR:

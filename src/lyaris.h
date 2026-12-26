@@ -328,6 +328,7 @@ typedef struct {
     volatile LONG dirty;
     volatile LONG apps_dirty;
     volatile LONG scanning;
+    volatile LONG stop;
     HANDLE rescan_evt;
     HANDLE stop_evt;
     HANDLE thread;

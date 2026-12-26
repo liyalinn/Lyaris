@@ -6,14 +6,14 @@ A minimal native application and file launcher for Windows 11 written in pure CR
 
 <img src="assets/preview.png" width="820" alt="Lyaris">
 
-Single `~126 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependencies
+Single `~129 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependencies
 
 </div>
 
 ## Size & RAM
 
-- **Binary:** `126.0 KB` single portable executable (5 core Win32 DLLs, zero CRT)
-- **Config:** Stored inside `lyaris.exe` (NTFS Alternate Data Stream)
+- **Binary:** `129.0 KB` single portable executable (5 core Win32 DLLs, zero CRT)
+- **Config:** `%LOCALAPPDATA%\Lyaris\config.ini` (editable in-app via **Configure**)
 
 | Setup | Idle RAM | Background Processes |
 |---|---|---|
@@ -43,7 +43,7 @@ Open **Configure** directly inside Lyaris.
 | `Height` | `100%` | `70%` – `150%` |
 | `Position X` | `0` | `-80` – `80` |
 | `Position Y` | `-56` | `-80` – `80` |
-| `Font` | `Bahnschrift` | Installed Windows fonts |
+| `Font` | `Bahnschrift` | 8 presets (or any installed font in `config.ini`) |
 | `Placeholder` | *(blank)* | Custom text |
 | `Index User Folders` | `On` | `On`, `Off` |
 | `Max Files` | `60000` | `10000` – `500000` |

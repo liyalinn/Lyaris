@@ -203,9 +203,12 @@ bool apps_newest_cache(WBuf *out) {
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW((const wchar_t *)pat.data, &fd);
     wchar_t best[MAX_PATH] = {0};
+    uint64_t best_mt = 0;
     if (h != INVALID_HANDLE_VALUE) {
         do {
-            if (wcscmp(fd.cFileName, best) > 0) {
+            uint64_t mt = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+            if (!best[0] || mt > best_mt || (mt == best_mt && wcscmp(fd.cFileName, best) > 0)) {
+                best_mt = mt;
                 wcsncpy(best, fd.cFileName, MAX_PATH - 1);
                 best[MAX_PATH - 1] = 0;
             }
@@ -463,7 +466,7 @@ typedef struct {
     uint8_t depth;
 } ScanJob;
 
-static FileIndex *fi_scan(wchar_t *const *roots, const size_t *root_lens, size_t n_roots, size_t max_files) {
+static FileIndex *fi_scan(wchar_t *const *roots, const size_t *root_lens, size_t n_roots, size_t max_files, const volatile LONG *stop) {
     FileIndex *fi = (FileIndex *)calloc(1, sizeof(FileIndex));
     if (!fi) return NULL;
     fi->refcount = 1;
@@ -490,8 +493,10 @@ static FileIndex *fi_scan(wchar_t *const *roots, const size_t *root_lens, size_t
     WIN32_FIND_DATAW fd;
     WBuf pat = {0};
     bool hit_max = false;
+    bool aborted = false;
 
     while (qhead < qtail && !hit_max) {
+        if (stop && *stop) { aborted = true; break; }
         ScanJob job = queue[qhead++];
         pat.len = 0;
         wb_push_slice(&pat, (const uint16_t *)job.dir, job.dir_len);
@@ -500,6 +505,7 @@ static FileIndex *fi_scan(wchar_t *const *roots, const size_t *root_lens, size_t
                                     FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
         if (h != INVALID_HANDLE_VALUE) {
             do {
+                if (stop && *stop) { aborted = true; break; }
                 size_t n = wcslen(fd.cFileName);
                 DWORD attr = fd.dwFileAttributes;
                 bool dot = (n > 0 && fd.cFileName[0] == L'.');
@@ -559,11 +565,17 @@ static FileIndex *fi_scan(wchar_t *const *roots, const size_t *root_lens, size_t
             FindClose(h);
         }
         free(job.dir);
+        if (aborted) break;
     }
 
     while (qhead < qtail) free(queue[qhead++].dir);
     free(queue);
     wb_free(&pat);
+
+    if (aborted) {
+        fi_release(fi);
+        return NULL;
+    }
 
     bb_shrink(&fi->names);
     if (fi->n_entries > 0) {
@@ -699,9 +711,15 @@ static DWORD WINAPI indexer_thread(LPVOID param) {
     free(init);
 
     for (;;) {
+        if (ix->stop) goto exit_thread;
         InterlockedExchange(&ix->scanning, 1);
         InterlockedExchange(&ix->dirty, 0);
-        FileIndex *idx = fi_scan(roots, root_lens, n_roots, max_files);
+        FileIndex *idx = fi_scan(roots, root_lens, n_roots, max_files, &ix->stop);
+        if (ix->stop || !idx) {
+            fi_release(idx);
+            InterlockedExchange(&ix->scanning, 0);
+            goto exit_thread;
+        }
         AcquireSRWLockExclusive(&ix->lock);
         FileIndex *old = ix->current;
         ix->current = idx;
@@ -785,9 +803,10 @@ FileIndex *indexer_get(Indexer *ix) {
 
 void indexer_destroy(Indexer *ix) {
     if (!ix) return;
+    InterlockedExchange(&ix->stop, 1);
     SetEvent(ix->stop_evt);
     if (ix->thread) {
-        WaitForSingleObject(ix->thread, 1500);
+        WaitForSingleObject(ix->thread, INFINITE);
         CloseHandle(ix->thread);
     }
     CloseHandle(ix->rescan_evt);

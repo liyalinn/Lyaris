@@ -124,6 +124,8 @@ static void test_config_parse_and_hidden(void) {
         "pos_x = -20\n"
         "pos_y = 35\n"
         "placeholder = Hello ; not a comment?\n"
+        "[indexing]\n"
+        "extra_roots = C:\\A ; B, D:\\Notes\n"
         "[commands]\n"
         "My Tool | mt, tool = @cmd.exe /c echo hi\n"
         "[hidden]\n"
@@ -146,6 +148,10 @@ static void test_config_parse_and_hidden(void) {
     CHECK(c.backdrop == BACKDROP_ACRYLIC);
     CHECK(c.opacity == 42 && c.width == 120 && c.height == 90);
     CHECK(c.pos_x == -20 && c.pos_y == 35);
+    CHECK(strcmp(c.placeholder, "Hello ; not a comment?") == 0);
+    CHECK(c.n_extra_roots == 2);
+    CHECK(wcscmp(c.extra_roots[0], L"C:\\A ; B") == 0);
+    CHECK(wcscmp(c.extra_roots[1], L"D:\\Notes") == 0);
     CHECK(c.n_commands == 1);
     CHECK(strcmp(c.commands[0].title, "My Tool") == 0);
     CHECK(c.commands[0].n_aliases == 2);
@@ -319,18 +325,22 @@ static void test_in_ui_config_mutations_and_hotkeys(void) {
     config_free(&c);
 }
 
-static void test_ntfs_ads_roundtrip_on_running_exe(void) {
-    WBuf ads = {0};
-    CHECK(current_exe_path(&ads));
-    CHECK(wb_push_wstr(&ads, L":lyaris_unit_test"));
-    const char *payload = "[general]\ntrim_memory=true\n";
-    CHECK(write_file_direct((const wchar_t *)ads.data, payload, strlen(payload)));
+static void test_config_atomic_ini_roundtrip(void) {
+    WBuf p = {0};
+    CHECK(local_dir(&p));
+    CHECK(wb_push_wstr(&p, L"\\lyaris_unit_test.ini"));
+    const char *payload = "[general]\ntrim_memory=false\n[appearance]\nbackdrop=mica\n";
+    CHECK(write_file_atomic((const wchar_t *)p.data, payload, strlen(payload)));
     ByteBuf read = {0};
-    CHECK(read_file_all((const wchar_t *)ads.data, &read));
+    CHECK(read_file_all((const wchar_t *)p.data, &read));
     CHECK(read.len == strlen(payload) && memcmp(read.data, payload, read.len) == 0);
-    DeleteFileW((const wchar_t *)ads.data);
+    Config c = {0};
+    config_parse(&c, (const char *)read.data, read.len);
+    CHECK(c.trim_memory == false && c.backdrop == BACKDROP_MICA);
+    config_free(&c);
+    DeleteFileW((const wchar_t *)p.data);
     bb_free(&read);
-    wb_free(&ads);
+    wb_free(&p);
 }
 
 int main(void) {
@@ -346,7 +356,7 @@ int main(void) {
     RUN(test_search_commands_and_favorites);
     RUN(test_fmt_and_parse_numbers);
     RUN(test_in_ui_config_mutations_and_hotkeys);
-    RUN(test_ntfs_ads_roundtrip_on_running_exe);
+    RUN(test_config_atomic_ini_roundtrip);
     printf("\nResults: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

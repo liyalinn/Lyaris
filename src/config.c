@@ -617,6 +617,7 @@ static void replace_str(char **slot, const char *s, size_t len) {
 }
 
 void config_parse(Config *c, const char *text, size_t len) {
+    config_free(c);
     config_init_default(c);
     enum { SEC_SETTINGS = 0, SEC_COMMANDS = 1, SEC_HIDDEN = 2 } sec = SEC_SETTINGS;
     bool saw_commands = false;
@@ -692,10 +693,13 @@ void config_parse(Config *c, const char *text, size_t len) {
 
         size_t klen = 0, vlen = 0;
         const char *ktok = trim_ascii_slice(line, kraw_len, &klen);
-        const char *vtok = strip_inline_comment(vraw, vraw_len, &vlen);
         char key[64];
         if (klen == 0 || klen >= sizeof(key)) continue;
         ascii_lower_copy(key, ktok, klen);
+        bool keep_raw = (strcmp(key, "placeholder") == 0 || strcmp(key, "font") == 0 || strcmp(key, "extra_roots") == 0);
+        const char *vtok = keep_raw
+            ? trim_ascii_slice(vraw, vraw_len, &vlen)
+            : strip_inline_comment(vraw, vraw_len, &vlen);
         char *val = xstrndup(vtok, vlen);
         if (!val) continue;
 
@@ -780,7 +784,7 @@ void config_parse(Config *c, const char *text, size_t len) {
             const char *rp = val;
             while (*rp) {
                 const char *sep = rp;
-                while (*sep && *sep != ',' && *sep != ';') sep++;
+                while (*sep && *sep != ',') sep++;
                 size_t rl = 0;
                 const char *rt = trim_ascii_slice(rp, (size_t)(sep - rp), &rl);
                 if (rl > 0) {
@@ -826,7 +830,7 @@ void config_parse(Config *c, const char *text, size_t len) {
 }
 
 bool config_path(WBuf *out) {
-    return current_exe_path(out) && wb_push_wstr(out, L":config");
+    return local_dir(out) && wb_push_wstr(out, L"\\config.ini");
 }
 
 static bool legacy_ini_path(WBuf *dir_out, WBuf *ini_out) {
@@ -845,9 +849,12 @@ void config_load(Config *c) {
     if (read_file_all((const wchar_t *)path.data, &data)) {
         config_parse(c, (const char *)data.data, data.len);
     } else {
-
-        WBuf ldir = {0}, lini = {0};
-        if (legacy_ini_path(&ldir, &lini) && read_file_all((const wchar_t *)lini.data, &data)) {
+        WBuf ads = {0}, ldir = {0}, lini = {0};
+        if (current_exe_path(&ads) && wb_push_wstr(&ads, L":config") &&
+            read_file_all((const wchar_t *)ads.data, &data)) {
+            config_parse(c, (const char *)data.data, data.len);
+            if (config_save(c)) DeleteFileW((const wchar_t *)ads.data);
+        } else if (legacy_ini_path(&ldir, &lini) && read_file_all((const wchar_t *)lini.data, &data)) {
             config_parse(c, (const char *)data.data, data.len);
             if (config_save(c)) {
                 DeleteFileW((const wchar_t *)lini.data);
@@ -857,6 +864,7 @@ void config_load(Config *c) {
             config_init_default(c);
             config_save(c);
         }
+        wb_free(&ads);
         wb_free(&ldir);
         wb_free(&lini);
     }
@@ -942,7 +950,7 @@ bool config_save(const Config *c) {
     }
 
     WBuf path = {0};
-    bool ok = config_path(&path) && write_file_direct((const wchar_t *)path.data, body.data, body.len);
+    bool ok = config_path(&path) && write_file_atomic((const wchar_t *)path.data, body.data, body.len);
     wb_free(&path);
     bb_free(&body);
     return ok;

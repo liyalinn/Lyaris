@@ -11,6 +11,7 @@ static volatile LONG g_hk_held = 0;
 static volatile LONG g_solo_win_vk = 0;
 static volatile LONG g_solo_win_dirty = 0;
 static volatile LONG g_hook_tid = 0;
+static HANDLE g_hook_thread = NULL;
 
 static inline bool hk_down(int vk) { return GetAsyncKeyState(vk) < 0; }
 
@@ -126,6 +127,11 @@ void hotkey_uninstall(HWND hwnd) {
     UnregisterHotKey(hwnd, 1);
     LONG tid = InterlockedExchange(&g_hook_tid, 0);
     if (tid != 0) PostThreadMessageW((DWORD)tid, WM_QUIT, 0, 0);
+    if (g_hook_thread) {
+        WaitForSingleObject(g_hook_thread, 1500);
+        CloseHandle(g_hook_thread);
+        g_hook_thread = NULL;
+    }
     InterlockedExchange(&g_hk_held, 0);
     InterlockedExchange(&g_solo_win_vk, 0);
     InterlockedExchange(&g_solo_win_dirty, 0);
@@ -147,7 +153,8 @@ bool hotkey_install(HWND hwnd, uint32_t mods, uint32_t vk) {
     if (th) {
         WaitForSingleObject(init.ready_evt, INFINITE);
         ok = init.ok;
-        CloseHandle(th);
+        if (ok) g_hook_thread = th;
+        else CloseHandle(th);
     }
     CloseHandle(init.ready_evt);
     return ok;
