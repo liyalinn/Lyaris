@@ -509,6 +509,32 @@ int32_t sh_run(const uint16_t *cmdline_u, const uint16_t *verb_u) {
     return ok ? 1 : 0;
 }
 
+int32_t sh_run_elevated_wait(const uint16_t *exe_u, const uint16_t *params_u) {
+    if (!exe_u || !exe_u[0] || !load_api() || !api.ShellExecuteExW) return 0;
+    api.CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    SHELLEXECUTEINFOW sei;
+    memset(&sei, 0, sizeof sei);
+    sei.cbSize = sizeof sei;
+    sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = L"runas";
+    sei.lpFile = (LPCWSTR)exe_u;
+    sei.lpParameters = (params_u && params_u[0]) ? (LPCWSTR)params_u : NULL;
+    sei.nShow = SW_HIDE;
+    int32_t ok = 0;
+    if (api.ShellExecuteExW(&sei)) {
+        if (sei.hProcess) {
+            WaitForSingleObject(sei.hProcess, INFINITE);
+            DWORD code = 1;
+            if (GetExitCodeProcess(sei.hProcess, &code) && code == 0) ok = 1;
+            CloseHandle(sei.hProcess);
+        } else {
+            ok = 1;
+        }
+    }
+    api.CoUninitialize();
+    return ok;
+}
+
 int32_t sh_reveal(const uint16_t *target_u) {
     if (!load_api() || !api.ShellExecuteExW) return 0;
     const wchar_t *raw = (const wchar_t *)target_u;

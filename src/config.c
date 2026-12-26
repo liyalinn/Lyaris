@@ -128,7 +128,7 @@ int helper_shell_policy(int argc, wchar_t **argv) {
         RegDeleteKeyW(HKEY_LOCAL_MACHINE, kLyKey);
         RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Lyaris");
     }
-    return 0;
+    return shell_policy_matches(disable) ? 0 : 1;
 }
 
 static bool is_none_token(const char *t) {

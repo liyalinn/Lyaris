@@ -22,8 +22,10 @@
 #define WM_APP_QUIT       (WM_APP + 4)
 #define WM_APP_TRIM       (WM_APP + 5)
 #define WM_APP_PICK_DONE  (WM_APP + 6)
-#define WM_APP_SYNC_TASK  (WM_APP + 7)
-#define WM_APP_SETTINGS   (WM_APP + 8)
+#define WM_APP_SYNC_TASK    (WM_APP + 7)
+#define WM_APP_SETTINGS     (WM_APP + 8)
+#define WM_APP_STARTUP_DONE (WM_APP + 9)
+#define WM_APP_POLICY_DONE  (WM_APP + 10)
 
 #define LYARIS_CLASS L"LyarisSpotlight"
 
@@ -493,6 +495,7 @@ void ui_run(int start_mode);
 int32_t sh_build_apps_cache(const uint16_t *out_path, int32_t icon_px, const uint16_t *exts);
 int32_t sh_open(const uint16_t *target, const uint16_t *verb);
 int32_t sh_run(const uint16_t *cmdline, const uint16_t *verb);
+int32_t sh_run_elevated_wait(const uint16_t *exe, const uint16_t *params);
 int32_t sh_reveal(const uint16_t *target);
 int32_t sh_pick_path(int32_t pick_folder, const uint16_t *out_path);
 int32_t sh_mark_fullscreen(uint64_t hwnd_val, int32_t is_fs);

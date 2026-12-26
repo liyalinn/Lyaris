@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check MinGW-w64 toolchain
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gcc -ErrorAction SilentlyContinue)) {
+            if (Test-Path 'C:\msys64\mingw64\bin') {
+              "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+            }
+          }
+          gcc --version
+          windres --version
+          objdump --version
+
+      - name: Build portable binary, run unit tests, and audit PE imports
+        shell: pwsh
+        run: .\build.ps1 -Portable
+
+      - name: Inspect PE sections and stack reserve
+        shell: pwsh
+        run: |
+          objdump -p build\lyaris.exe | Select-String 'DLL Name:|SizeOfStackReserve'
+          objdump -h build\lyaris.exe
+
+      - name: Upload lyaris.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lyaris-x64-portable
+          path: build/lyaris.exe
+          if-no-files-found: error

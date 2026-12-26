@@ -248,6 +248,23 @@ static int helper_run(int argc, wchar_t **argv) {
     return sh_run((const uint16_t *)argv[2], (const uint16_t *)argv[1]) ? 0 : 1;
 }
 
+static int helper_elevate(int argc, wchar_t **argv) {
+    if (argc < 3) return 2;
+    const wchar_t *flag = argv[1];
+    const wchar_t *mode = argv[2];
+    if (_wcsicmp(flag, L"--startup") != 0 && _wcsicmp(flag, L"--shell-policy") != 0) return 2;
+    if (_wcsicmp(mode, L"on") != 0 && _wcsicmp(mode, L"off") != 0) return 2;
+    WBuf exe = {0}, params = {0};
+    int rc = 1;
+    if (current_exe_path(&exe) && wb_push_wstr(&params, flag) &&
+        wb_push_char(&params, L' ') && wb_push_wstr(&params, mode)) {
+        rc = sh_run_elevated_wait(exe.data, params.data) ? 0 : 1;
+    }
+    wb_free(&params);
+    wb_free(&exe);
+    return rc;
+}
+
 static int helper_reveal(int argc, wchar_t **argv) {
     if (argc < 2) return 2;
     return sh_reveal((const uint16_t *)argv[1]) ? 0 : 1;
@@ -473,6 +490,8 @@ void WINAPI LyarisEntry(void) {
             rc = helper_shell_policy(sub_argc, sub_argv);
         } else if (_wcsicmp(sub_argv[0], L"--startup") == 0) {
             rc = helper_startup(sub_argc, sub_argv);
+        } else if (_wcsicmp(sub_argv[0], L"--elevate") == 0) {
+            rc = helper_elevate(sub_argc, sub_argv);
         } else if (_wcsicmp(sub_argv[0], L"--quit") == 0) {
             ui_signal_running(WM_APP_QUIT);
         } else if (_wcsicmp(sub_argv[0], L"--settings") == 0) {

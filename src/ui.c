@@ -513,6 +513,8 @@ typedef struct {
     History history;
     Favorites favorites;
     bool helper_running;
+    bool startup_pending;
+    bool policy_pending;
     uint64_t apps_refreshed;
     bool indexed_once;
 } Ui;
@@ -777,8 +779,7 @@ static void ui_apply_theme(Ui *u) {
 
 static HANDLE ui_spawn_helper(const Ui *u, const wchar_t *const *args, size_t nargs, DWORD flags, bool keep_elevated) {
     if (!keep_elevated && is_elevated()) {
-        HANDLE h = spawn_unelevated(u->exe, args, nargs, flags);
-        if (h) return h;
+        return spawn_unelevated(u->exe, args, nargs, flags);
     }
     return spawn_process(u->exe, u->exe, args, nargs, flags);
 }
@@ -791,6 +792,7 @@ static void ui_spawn_open(const Ui *u, const uint16_t *target, size_t len, bool 
     const wchar_t *args[3] = { L"--open", verb, tw };
     HANDLE h = ui_spawn_helper(u, args, 3, CREATE_NO_WINDOW, as_admin);
     if (h) CloseHandle(h);
+    else if (!as_admin && is_elevated()) MessageBeep(MB_ICONWARNING);
     free(tw);
 }
 
@@ -802,6 +804,7 @@ static void ui_spawn_run(const Ui *u, const uint16_t *cmdline, size_t len, bool 
     const wchar_t *args[3] = { L"--run", verb, cw };
     HANDLE h = ui_spawn_helper(u, args, 3, CREATE_NO_WINDOW, as_admin);
     if (h) CloseHandle(h);
+    else if (!as_admin && is_elevated()) MessageBeep(MB_ICONWARNING);
     free(cw);
 }
 
@@ -812,6 +815,7 @@ static void ui_spawn_reveal(const Ui *u, const uint16_t *target, size_t len) {
     const wchar_t *args[2] = { L"--reveal", tw };
     HANDLE h = ui_spawn_helper(u, args, 2, CREATE_NO_WINDOW, false);
     if (h) CloseHandle(h);
+    else if (is_elevated()) MessageBeep(MB_ICONWARNING);
     free(tw);
 }
 
@@ -834,28 +838,67 @@ static void ui_spawn_fs(Ui *u, HWND fs_hwnd, bool is_fs) {
     u->fs_proc = ui_spawn_helper(u, args, 3, CREATE_NO_WINDOW, false);
 }
 
-static void ui_spawn_shell_policy(const Ui *u, bool disable) {
-    if (shell_policy_matches(disable)) return;
-    const wchar_t *mode = disable ? L"on" : L"off";
+typedef struct {
+    HANDLE proc;
+    HWND hwnd;
+    UINT msg;
+    LPARAM lp;
+} ChildWaitCtx;
+
+static DWORD WINAPI child_wait_thread(LPVOID p) {
+    ChildWaitCtx *ctx = (ChildWaitCtx *)p;
+    WaitForSingleObject(ctx->proc, INFINITE);
+    DWORD code = 1;
+    bool ok = GetExitCodeProcess(ctx->proc, &code) && code == 0;
+    CloseHandle(ctx->proc);
+    PostMessageW(ctx->hwnd, ctx->msg, ok ? 1u : 0u, ctx->lp);
+    free(ctx);
+    return 0;
+}
+
+static void ui_spawn_elev_op(Ui *u, const wchar_t *flag, bool want, UINT done_msg, bool *pending_flag) {
+    if (*pending_flag) return;
+    const wchar_t *mode = want ? L"on" : L"off";
+    HANDLE child = NULL;
     if (is_elevated()) {
-        const wchar_t *args[2] = { L"--shell-policy", mode };
-        HANDLE h = ui_spawn_helper(u, args, 2, CREATE_NO_WINDOW, true);
-        if (h) CloseHandle(h);
+        const wchar_t *args[2] = { flag, mode };
+        child = ui_spawn_helper(u, args, 2, CREATE_NO_WINDOW, true);
     } else {
-        WBuf cmd = {0};
-        wb_push_wstr(&cmd, L"@\"");
-        wb_push_wstr(&cmd, u->exe);
-        wb_push_wstr(&cmd, L"\" --shell-policy ");
-        wb_push_wstr(&cmd, mode);
-        ui_spawn_run(u, cmd.data, cmd.len, true);
-        wb_free(&cmd);
+        const wchar_t *args[3] = { L"--elevate", flag, mode };
+        child = ui_spawn_helper(u, args, 3, CREATE_NO_WINDOW, false);
+    }
+    if (!child) {
+        PostMessageW(u->hwnd, done_msg, 0, want ? 1 : 0);
+        return;
+    }
+    ChildWaitCtx *ctx = (ChildWaitCtx *)malloc(sizeof(ChildWaitCtx));
+    if (!ctx) {
+        CloseHandle(child);
+        PostMessageW(u->hwnd, done_msg, 0, want ? 1 : 0);
+        return;
+    }
+    ctx->proc = child;
+    ctx->hwnd = u->hwnd;
+    ctx->msg = done_msg;
+    ctx->lp = want ? 1 : 0;
+    HANDLE th = CreateThread(NULL, 256 * 1024, child_wait_thread, ctx, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    if (th) {
+        CloseHandle(th);
+        *pending_flag = true;
+    } else {
+        CloseHandle(child);
+        free(ctx);
+        PostMessageW(u->hwnd, done_msg, 0, want ? 1 : 0);
     }
 }
 
-static void ui_apply_windows_start(const Ui *u, bool disable) {
-    apply_user_search_policy(disable);
-    ui_spawn_taskbar(u, disable);
-    ui_spawn_shell_policy(u, disable);
+static void ui_apply_windows_start(Ui *u, bool disable) {
+    if (shell_policy_matches(disable)) {
+        apply_user_search_policy(disable);
+        ui_spawn_taskbar(u, disable);
+        return;
+    }
+    ui_spawn_elev_op(u, L"--shell-policy", disable, WM_APP_POLICY_DONE, &u->policy_pending);
 }
 
 static void ui_save_config(Ui *u) {
@@ -1509,23 +1552,6 @@ static void ui_trim(Ui *u) {
     SetProcessWorkingSetSizeEx(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1, 0);
 }
 
-typedef struct {
-    HANDLE proc;
-    HWND hwnd;
-    UINT msg;
-} ChildWaitCtx;
-
-static DWORD WINAPI child_wait_thread(LPVOID p) {
-    ChildWaitCtx *ctx = (ChildWaitCtx *)p;
-    WaitForSingleObject(ctx->proc, INFINITE);
-    DWORD code = 1;
-    bool ok = GetExitCodeProcess(ctx->proc, &code) && code == 0;
-    CloseHandle(ctx->proc);
-    PostMessageW(ctx->hwnd, ctx->msg, ok ? 1u : 0u, 0);
-    free(ctx);
-    return 0;
-}
-
 static bool pick_temp_path(WBuf *out) {
     return local_dir(out) && wb_push_wstr(out, L"\\pick.tmp");
 }
@@ -1547,6 +1573,7 @@ static void ui_launch_picker(Ui *u, bool folder, int32_t edit_idx) {
     ctx->proc = child;
     ctx->hwnd = u->hwnd;
     ctx->msg = WM_APP_PICK_DONE;
+    ctx->lp = 0;
     HANDLE th = CreateThread(NULL, 256 * 1024, child_wait_thread, ctx, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!th) { CloseHandle(child); free(ctx); return; }
     CloseHandle(th);
@@ -1644,6 +1671,7 @@ static void ui_maybe_refresh_apps(Ui *u, bool force) {
     ctx->proc = child;
     ctx->hwnd = u->hwnd;
     ctx->msg = WM_APP_APPS_READY;
+    ctx->lp = 0;
     HANDLE th = CreateThread(NULL, 256 * 1024, child_wait_thread, ctx, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (th) {
         CloseHandle(th);
@@ -2106,13 +2134,19 @@ static void ui_cycle_setting(Ui *u, SettingId sid, int dir) {
 
     switch (sid) {
         case SET_START_LOGIN:
-            c->start_at_login = !c->start_at_login;
-            sync_startup_task(c->start_at_login, u->exe, u->hwnd);
-            break;
-        case SET_DISABLE_WIN_START:
-            c->disable_windows_start = !c->disable_windows_start;
-            ui_apply_windows_start(u, c->disable_windows_start);
-            break;
+            ui_spawn_elev_op(u, L"--startup", !c->start_at_login, WM_APP_STARTUP_DONE, &u->startup_pending);
+            return;
+        case SET_DISABLE_WIN_START: {
+            bool want = !c->disable_windows_start;
+            if (shell_policy_matches(want)) {
+                c->disable_windows_start = want;
+                apply_user_search_policy(want);
+                ui_spawn_taskbar(u, want);
+                break;
+            }
+            ui_spawn_elev_op(u, L"--shell-policy", want, WM_APP_POLICY_DONE, &u->policy_pending);
+            return;
+        }
         case SET_TRIM_MEMORY:
             c->trim_memory = !c->trim_memory;
             break;
@@ -2365,10 +2399,22 @@ static void ui_reset_selected_default(Ui *u) {
 
     switch (sid) {
         case SET_START_LOGIN:
-            if (c->start_at_login) { c->start_at_login = false; sync_startup_task(false, u->exe, u->hwnd); }
+            if (c->start_at_login) {
+                ui_spawn_elev_op(u, L"--startup", false, WM_APP_STARTUP_DONE, &u->startup_pending);
+                return;
+            }
             break;
         case SET_DISABLE_WIN_START:
-            if (c->disable_windows_start) { c->disable_windows_start = false; ui_apply_windows_start(u, false); }
+            if (c->disable_windows_start) {
+                if (shell_policy_matches(false)) {
+                    c->disable_windows_start = false;
+                    apply_user_search_policy(false);
+                    ui_spawn_taskbar(u, false);
+                    break;
+                }
+                ui_spawn_elev_op(u, L"--shell-policy", false, WM_APP_POLICY_DONE, &u->policy_pending);
+                return;
+            }
             break;
         case SET_TRIM_MEMORY:   c->trim_memory = true; break;
         case SET_SHOW_TASKBAR:  c->show_taskbar = true; break;
@@ -3142,13 +3188,35 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_PICK_DONE:
             ui_finish_picker(u, wp != 0);
             return 0;
-        case WM_APP_SYNC_TASK: {
-            WBuf cmd = {0};
-            wb_push_wstr(&cmd, L"@\"");
-            wb_push_wstr(&cmd, u->exe);
-            wb_push_wstr(&cmd, wp ? L"\" --startup on" : L"\" --startup off");
-            ui_spawn_run(u, cmd.data, cmd.len, true);
-            wb_free(&cmd);
+        case WM_APP_SYNC_TASK:
+            ui_spawn_elev_op(u, L"--startup", wp != 0, WM_APP_STARTUP_DONE, &u->startup_pending);
+            return 0;
+        case WM_APP_STARTUP_DONE: {
+            u->startup_pending = false;
+            bool want = (lp != 0);
+            bool ok = (wp != 0);
+            u->cfg.start_at_login = ok ? want : !want;
+            ui_save_config(u);
+            if (!ok) MessageBeep(MB_ICONWARNING);
+            if (u->visible) { ui_refresh(u, false); ui_redraw(u); }
+            else if (u->cfg.trim_memory) ui_trim(u);
+            return 0;
+        }
+        case WM_APP_POLICY_DONE: {
+            u->policy_pending = false;
+            bool want = (lp != 0);
+            bool ok = (wp != 0);
+            if (ok) {
+                u->cfg.disable_windows_start = want;
+                apply_user_search_policy(want);
+                ui_spawn_taskbar(u, want);
+            } else {
+                u->cfg.disable_windows_start = !want;
+                MessageBeep(MB_ICONWARNING);
+            }
+            ui_save_config(u);
+            if (u->visible) { ui_refresh(u, false); ui_redraw(u); }
+            else if (u->cfg.trim_memory) ui_trim(u);
             return 0;
         }
         case WM_ACTIVATE:
