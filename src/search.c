@@ -238,6 +238,7 @@ bool detect_run(const char *raw, ByteBuf *out) {
         size_t rlen = 0;
         const char *r = trim_ascii_slice(s + 1, slen - 1, &rlen);
         if (rlen == 0) return false;
+        bb_push_byte(out, '>');
         bb_push_bytes(out, r, rlen);
         return true;
     }
@@ -517,7 +518,10 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
                                          NO_ICON, GLYPH_WEB, (int)rank, 0));
                 wb_free(&tw);
             } else if (e->kind == FAV_RUN) {
-                rl_push(out, make_item_w(KIND_RUN, target16.data, target16.len, target16.data, target16.len,
+                const uint16_t *tt = target16.data;
+                size_t tl = target16.len;
+                if (tl > 1 && tt[0] == L'>') { tt++; tl--; }
+                rl_push(out, make_item_w(KIND_RUN, tt, tl, target16.data, target16.len,
                                          NO_ICON, GLYPH_RUN, (int)rank, 0));
             } else if (e->kind == FAV_FILE || e->kind == FAV_FOLDER) {
                 bool dir = (e->kind == FAV_FOLDER);
@@ -708,11 +712,14 @@ void search_run(const uint16_t *query, size_t qlen, const SearchCtx *cx, ResultL
     }
 
     if (has_run && !config_is_hidden_str(cx->cfg, (const char *)det_run.data)) {
-        WBuf tw = {0};
-        utf8_to_wbuf((const char *)det_run.data, det_run.len, &tw);
-        int fr = favorites_rank(cx->favorites, FAV_RUN, tw.data, tw.len);
-        rl_push(out, make_item_w(KIND_RUN, tw.data, tw.len, tw.data, tw.len, NO_ICON, GLYPH_RUN, fr, 20000));
-        wb_free(&tw);
+        WBuf gw = {0};
+        utf8_to_wbuf((const char *)det_run.data, det_run.len, &gw);
+        const uint16_t *tt = gw.data;
+        size_t tl = gw.len;
+        if (tl > 1 && tt[0] == L'>') { tt++; tl--; }
+        int fr = favorites_rank(cx->favorites, FAV_RUN, gw.data, gw.len);
+        rl_push(out, make_item_w(KIND_RUN, tt, tl, gw.data, gw.len, NO_ICON, GLYPH_RUN, fr, 20000));
+        wb_free(&gw);
     } else if (has_url && !config_is_hidden_str(cx->cfg, (const char *)det_url.data)) {
         WBuf gw = {0}, tw = {0};
         utf8_to_wbuf((const char *)det_url.data, det_url.len, &gw);

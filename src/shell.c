@@ -433,6 +433,31 @@ int32_t sh_run(const uint16_t *cmdline_u, const uint16_t *verb_u) {
         raw++;
         while (*raw == L' ' || *raw == L'\t') raw++;
     }
+    if (*raw == L'>') {
+        raw++;
+        while (*raw == L' ' || *raw == L'\t') raw++;
+        if (!*raw) return 0;
+        wchar_t params[2064];
+        size_t rl = wcslen(raw);
+        if (rl > 2040) rl = 2040;
+        const wchar_t *flag = hidden ? L"/c \"" : L"/k \"";
+        memcpy(params, flag, 4 * sizeof(wchar_t));
+        memcpy(params + 4, raw, rl * sizeof(wchar_t));
+        params[4 + rl] = L'"';
+        params[5 + rl] = 0;
+        api.CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        SHELLEXECUTEINFOW sei;
+        memset(&sei, 0, sizeof sei);
+        sei.cbSize = sizeof sei;
+        sei.fMask = SEE_MASK_NOASYNC;
+        sei.lpVerb = (verb_u && verb_u[0]) ? (LPCWSTR)verb_u : NULL;
+        sei.lpFile = L"cmd.exe";
+        sei.lpParameters = params;
+        sei.nShow = hidden ? SW_HIDE : SW_SHOWNORMAL;
+        BOOL ok = api.ShellExecuteExW(&sei);
+        api.CoUninitialize();
+        return ok ? 1 : 0;
+    }
     wchar_t expanded[2048];
     DWORD n = ExpandEnvironmentStringsW(raw, expanded, 2048);
     const wchar_t *s = (n > 0 && n < 2048) ? expanded : raw;
@@ -488,7 +513,7 @@ int32_t sh_reveal(const uint16_t *target_u) {
     if (!load_api() || !api.ShellExecuteExW) return 0;
     const wchar_t *raw = (const wchar_t *)target_u;
     while (*raw == L' ' || *raw == L'\t') raw++;
-    if (*raw == L'@') {
+    if (*raw == L'@' || *raw == L'>') {
         raw++;
         while (*raw == L' ' || *raw == L'\t') raw++;
     }

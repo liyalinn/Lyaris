@@ -119,10 +119,10 @@ static void test_config_parse_and_hidden(void) {
         "theme = light\n"
         "backdrop = acrylic\n"
         "opacity = 42\n"
-        "width = 120\n"
+        "width = 65\n"
         "height = 90\n"
-        "pos_x = -20\n"
-        "pos_y = 35\n"
+        "pos_x = -100\n"
+        "pos_y = 100\n"
         "placeholder = Hello ; not a comment?\n"
         "[indexing]\n"
         "extra_roots = C:\\A ; B, D:\\Notes\n"
@@ -146,8 +146,8 @@ static void test_config_parse_and_hidden(void) {
     CHECK(c.show_taskbar == false);
     CHECK(c.theme == THEME_LIGHT);
     CHECK(c.backdrop == BACKDROP_ACRYLIC);
-    CHECK(c.opacity == 42 && c.width == 120 && c.height == 90);
-    CHECK(c.pos_x == -20 && c.pos_y == 35);
+    CHECK(c.opacity == 42 && c.width == 65 && c.height == 90);
+    CHECK(c.pos_x == -100 && c.pos_y == 100);
     CHECK(strcmp(c.placeholder, "Hello ; not a comment?") == 0);
     CHECK(c.n_extra_roots == 2);
     CHECK(wcscmp(c.extra_roots[0], L"C:\\A ; B") == 0);
@@ -183,14 +183,19 @@ static void test_detect_url_and_run_and_encode(void) {
 
     b.len = 0;
     CHECK(detect_run("> whoami", &b));
-    CHECK(strcmp((const char *)b.data, "whoami") == 0);
+    CHECK(strcmp((const char *)b.data, ">whoami") == 0);
+    b.len = 0;
+    CHECK(detect_run("> echo hi && dir", &b));
+    CHECK(strcmp((const char *)b.data, ">echo hi && dir") == 0);
     b.len = 0;
     CHECK(detect_run("%appdata%\\Lyaris", &b));
     CHECK(strcmp((const char *)b.data, "%appdata%\\Lyaris") == 0);
     b.len = 0;
     CHECK(detect_run("services.msc", &b));
+    CHECK(strcmp((const char *)b.data, "services.msc") == 0);
     b.len = 0;
     CHECK(detect_run("C:\\Windows", &b));
+    CHECK(strcmp((const char *)b.data, "C:\\Windows") == 0);
     b.len = 0;
     CHECK(!detect_run("notepad", &b));
 

@@ -512,8 +512,8 @@ void config_init_default(Config *c) {
     c->theme = THEME_AUTO;
     c->backdrop = BACKDROP_GLASS;
     c->opacity = 16;
-    c->width = 80;
-    c->height = 100;
+    c->width = 28;
+    c->height = 50;
     c->pos_x = 0;
     c->pos_y = -56;
     c->font = xstrdup("Bahnschrift");
@@ -785,8 +785,11 @@ void config_parse(Config *c, const char *text, size_t len) {
                 memcpy(nb, ns, fl); nb[fl] = 0;
                 int64_t n = 0;
                 if (parse_i64(nb, &n)) {
-                    uint16_t clamped = (uint16_t)(n < 50 ? 50 : (n > 200 ? 200 : n));
-                    if (key[0] == 'w') c->width = clamped; else c->height = clamped;
+                    if (key[0] == 'w') {
+                        c->width = (uint16_t)(n < 15 ? 15 : (n > 100 ? 100 : n));
+                    } else {
+                        c->height = (uint16_t)(n < 20 ? 20 : (n > 100 ? 100 : n));
+                    }
                 }
             }
         } else if (strcmp(key, "pos_x") == 0 || strcmp(key, "pos_y") == 0) {

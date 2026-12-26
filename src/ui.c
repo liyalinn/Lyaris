@@ -57,16 +57,37 @@ static inline int32_t m_px(const Metrics *m, float v) {
     return m_round(v * m->s);
 }
 
-static Metrics metrics_new(uint32_t dpi, uint16_t width_pct, uint16_t height_pct) {
-    float dpi_s = (float)dpi / 96.0f;
-    float s = dpi_s * ((float)height_pct / 100.0f);
+static Metrics metrics_new(RECT wa, uint16_t width_pct, uint16_t height_pct) {
+    int32_t ww = wa.right - wa.left;
+    int32_t wh = wa.bottom - wa.top;
+    if (ww < 640) ww = 1920;
+    if (wh < 480) wh = 1032;
+    int32_t target_h = m_round((float)wh * ((float)height_pct / 100.0f));
+    float s = (float)target_h / 512.0f;
+    if (s < 0.45f) s = 0.45f;
     Metrics m;
     m.s = s;
-    m.w = m_round(680.0f * dpi_s * ((float)width_pct / 100.0f));
+    m.w = m_round((float)ww * ((float)width_pct / 100.0f));
+    int32_t min_w = m_round(260.0f * s);
+    if (m.w < min_w) m.w = min_w;
+    if (m.w > ww) m.w = ww;
     m.input_h = m_round(58.0f * s);
     m.row_h = m_round(40.0f * s);
     m.pad_top = m_round(6.0f * s);
     m.pad_bottom = m_round(8.0f * s);
+    int32_t total = m.input_h + m.pad_top + MAX_VIS_ROWS * m.row_h + m.pad_bottom;
+    if (total > wh) {
+        m.row_h = (int32_t)(40.0f * s);
+        total = m.input_h + m.pad_top + MAX_VIS_ROWS * m.row_h + m.pad_bottom;
+        if (total > wh) {
+            m.input_h -= (total - wh);
+            if (m.input_h < 24) m.input_h = 24;
+        }
+    }
+    if (height_pct >= 100) {
+        int32_t cur = m.input_h + m.pad_top + MAX_VIS_ROWS * m.row_h + m.pad_bottom;
+        if (cur < wh) m.input_h += (wh - cur);
+    }
     m.side = m_round(8.0f * s);
     m.icon = m_round(28.0f * s);
     m.text_x = m_round(52.0f * s);
@@ -444,7 +465,7 @@ typedef struct {
     size_t saved_settings_scroll;
 
     bool adding_item;
-    bool editing_placeholder;
+    int32_t editing_setting;
     int32_t edit_sub_idx;
     bool capturing_hk;
     bool applying_theme;
@@ -676,12 +697,16 @@ static void ui_rebuild_fonts(Ui *u) {
     ui_update_stops(u);
 }
 
-static void ui_set_dpi(Ui *u, uint32_t dpi) {
-    if (dpi == u->dpi) return;
+static void ui_set_monitor_metrics(Ui *u, RECT wa, uint32_t dpi) {
+    bool sz_changed = (wa.right - wa.left) != (u->mon_work.right - u->mon_work.left) ||
+                      (wa.bottom - wa.top) != (u->mon_work.bottom - u->mon_work.top);
+    u->mon_work = wa;
+    if (!sz_changed && dpi == u->dpi) return;
     u->dpi = dpi;
-    u->m = metrics_new(dpi, u->cfg.width, u->cfg.height);
+    u->m = metrics_new(u->mon_work, u->cfg.width, u->cfg.height);
     ui_fonts_free(u);
     ui_surfaces_free(u);
+    u->win_h = 0;
 }
 
 static void ui_apply_theme(Ui *u) {
@@ -838,6 +863,8 @@ static void ui_reposition(Ui *u) {
     float fy = 0.5f + ((float)u->cfg.pos_y / 200.0f);
     u->win_x = wa.left + m_round((float)ax * fx);
     u->win_y = wa.top + m_round((float)ay * fy);
+    if (u->win_y + u->win_h > wa.bottom) u->win_y = wa.bottom - u->win_h;
+    if (u->win_y < wa.top) u->win_y = wa.top;
     if (u->visible) {
         SetWindowPos(u->hwnd, NULL, u->win_x, u->win_y, u->m.w, u->win_h,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
@@ -852,7 +879,7 @@ static bool filter_matches_u8(const uint8_t *q8, size_t qlen, const char *a, con
 }
 
 static void ui_build_filter_q8(const Ui *u, ByteBuf *out) {
-    if (u->adding_item || u->editing_placeholder || u->edit_sub_idx >= 0 || u->text_len == 0) return;
+    if (u->adding_item || u->editing_setting >= 0 || u->edit_sub_idx >= 0 || u->text_len == 0) return;
     wtf8_push(out, u->text, u->text_len);
     if (out->data) fz_fold_inplace(out->data, out->len);
 }
@@ -1049,10 +1076,7 @@ static void ui_layout(Ui *u) {
         : u->m.input_h + u->m.pad_top + (int32_t)vis * u->m.row_h + u->m.pad_bottom;
     if (y != u->win_h) {
         u->win_h = y;
-        if (u->visible) {
-            SetWindowPos(u->hwnd, NULL, 0, 0, u->m.w, y,
-                         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
-        }
+        ui_reposition(u);
     }
 }
 
@@ -1115,7 +1139,17 @@ static const wchar_t *ui_active_placeholder(const Ui *u, size_t *len_out) {
         *len_out = u->placeholder_u16.len;
         return (const wchar_t *)u->placeholder_u16.data;
     }
-    if (u->editing_placeholder || u->edit_sub_idx >= 0) {
+    if (u->editing_setting >= 0) {
+        switch ((SettingId)u->editing_setting) {
+            case SET_OPACITY:   s = L"0 - 90"; break;
+            case SET_WIDTH:     s = L"15 - 100"; break;
+            case SET_HEIGHT:    s = L"20 - 100"; break;
+            case SET_POS_X:
+            case SET_POS_Y:     s = L"-100 - 100"; break;
+            case SET_MAX_FILES: s = L"1000 - 2000000"; break;
+            default:            s = L""; break;
+        }
+    } else if (u->edit_sub_idx >= 0) {
         s = L"";
     } else if (u->adding_item) {
         s = (u->page == PAGE_COMMANDS) ? L"Name = command" : L"";
@@ -1549,8 +1583,9 @@ static void ui_finish_picker(Ui *u, bool ok) {
 static void ui_maybe_refresh_apps(Ui *u, bool force) {
     uint64_t now = now_secs();
     bool stale = (now > u->apps_refreshed && now - u->apps_refreshed > 3600ULL);
-    uint32_t want_px = (uint32_t)u->m.icon;
-    bool wrong_size = (!u->apps || u->apps->icon_px != want_px);
+    uint32_t need_px = (uint32_t)u->m.icon;
+    uint32_t want_px = (u->apps && u->apps->icon_px > need_px) ? u->apps->icon_px : need_px;
+    bool wrong_size = (!u->apps || u->apps->icon_px < need_px);
     bool dirty = InterlockedCompareExchange(&u->indexer->apps_dirty, 0, 0) != 0;
     if (!(force || stale || wrong_size || dirty) || u->helper_running) return;
 
@@ -1734,17 +1769,15 @@ static void ui_show(Ui *u) {
     memset(&mi, 0, sizeof(mi));
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(mon, &mi);
-    u->mon_work = mi.rcWork;
-
     SetWindowPos(u->hwnd, NULL, mi.rcWork.left, mi.rcWork.top, 0, 0,
                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
-    ui_set_dpi(u, get_window_dpi(u->hwnd));
+    ui_set_monitor_metrics(u, mi.rcWork, get_window_dpi(u->hwnd));
     if (!u->has_fonts) ui_rebuild_fonts(u);
     ui_apply_theme(u);
 
     u->page = PAGE_SEARCH;
     u->adding_item = false;
-    u->editing_placeholder = false;
+    u->editing_setting = -1;
     u->edit_sub_idx = -1;
     u->capturing_hk = false;
     u->anchor = 0;
@@ -1804,7 +1837,7 @@ static void ui_hide_with(Ui *u, bool restore_prev, HWND next_fg) {
     u->hidden_tick = GetTickCount64();
     u->page = PAGE_SEARCH;
     u->adding_item = false;
-    u->editing_placeholder = false;
+    u->editing_setting = -1;
     u->edit_sub_idx = -1;
 
     HWND fs_win = u->fs_win;
@@ -1837,7 +1870,7 @@ static void ui_enter_page(Ui *u, UiPage pg, size_t initial_sel, size_t initial_s
     ui_cancel_capture(u);
     u->page = pg;
     u->adding_item = false;
-    u->editing_placeholder = false;
+    u->editing_setting = -1;
     u->edit_sub_idx = -1;
     ui_clear_input(u);
     u->caret_on = true;
@@ -1938,7 +1971,7 @@ static bool ui_keybind_slot(Config *c, SettingId sid, char ***raw_out, Keybind *
 static void ui_apply_setting_effects(Ui *u, uint32_t fx) {
     ui_save_config(u);
     if (fx & FX_METRICS) {
-        u->m = metrics_new(u->dpi >= 96 ? u->dpi : 96, u->cfg.width, u->cfg.height);
+        u->m = metrics_new(u->mon_work, u->cfg.width, u->cfg.height);
         ui_surfaces_free(u);
         u->win_h = 0;
     }
@@ -1947,6 +1980,43 @@ static void ui_apply_setting_effects(Ui *u, uint32_t fx) {
     if (fx & FX_INDEX) ui_restart_indexer(u);
     ui_refresh(u, false);
     if (fx & (FX_METRICS | FX_POS)) ui_reposition(u);
+    if (fx & FX_METRICS) ui_maybe_refresh_apps(u, false);
+    ui_redraw(u);
+}
+
+static void ui_start_edit_setting(Ui *u, SettingId sid) {
+    u->editing_setting = (int32_t)sid;
+    ui_clear_input(u);
+    if (sid == SET_PLACEHOLDER) {
+        if (u->placeholder_u16.len > 0) {
+            size_t cl = u->placeholder_u16.len < MAX_TEXT ? u->placeholder_u16.len : MAX_TEXT;
+            memcpy(u->text, u->placeholder_u16.data, cl * sizeof(uint16_t));
+            u->text_len = cl;
+            u->text[cl] = 0;
+        }
+    } else {
+        char buf[32];
+        buf[0] = 0;
+        switch (sid) {
+            case SET_OPACITY:   fmt_u64(buf, u->cfg.opacity); break;
+            case SET_WIDTH:     fmt_u64(buf, u->cfg.width); break;
+            case SET_HEIGHT:    fmt_u64(buf, u->cfg.height); break;
+            case SET_POS_X:     fmt_i64(buf, u->cfg.pos_x); break;
+            case SET_POS_Y:     fmt_i64(buf, u->cfg.pos_y); break;
+            case SET_MAX_FILES: fmt_u64(buf, u->cfg.max_files); break;
+            default: break;
+        }
+        size_t n = strlen(buf);
+        for (size_t i = 0; i < n && i < MAX_TEXT; i++) u->text[i] = (uint16_t)(uint8_t)buf[i];
+        u->text_len = n;
+        u->text[n] = 0;
+    }
+    u->anchor = 0;
+    u->caret = u->text_len;
+    u->caret_on = true;
+    SetTimer(u->hwnd, TIMER_CARET, caret_blink_ms(), NULL);
+    ui_update_stops(u);
+    ui_fix_scroll(u);
     ui_redraw(u);
 }
 
@@ -1978,31 +2048,36 @@ static void ui_cycle_setting(Ui *u, SettingId sid, int dir) {
             fx |= FX_THEME;
             break;
         case SET_OPACITY: {
+            if (dir == 2) { ui_start_edit_setting(u, sid); return; }
             static const int32_t kOp[] = { 0, 8, 16, 24, 35, 50, 65, 80, 90 };
             c->opacity = (uint8_t)cycle_i32(kOp, sizeof(kOp) / sizeof(kOp[0]), c->opacity, dir);
             if (c->backdrop == BACKDROP_GLASS) fx |= FX_THEME;
             break;
         }
         case SET_WIDTH: {
-            static const int32_t kW[] = { 60, 70, 80, 90, 100, 110, 120, 140, 160, 200 };
+            if (dir == 2) { ui_start_edit_setting(u, sid); return; }
+            static const int32_t kW[] = { 15, 20, 25, 28, 35, 45, 60, 75, 90, 100 };
             c->width = (uint16_t)cycle_i32(kW, sizeof(kW) / sizeof(kW[0]), c->width, dir);
-            fx |= FX_METRICS;
+            fx |= FX_METRICS | FX_POS;
             break;
         }
         case SET_HEIGHT: {
-            static const int32_t kH[] = { 70, 80, 90, 100, 110, 120, 135, 150 };
+            if (dir == 2) { ui_start_edit_setting(u, sid); return; }
+            static const int32_t kH[] = { 20, 30, 40, 50, 60, 75, 90, 100 };
             c->height = (uint16_t)cycle_i32(kH, sizeof(kH) / sizeof(kH[0]), c->height, dir);
-            fx |= FX_METRICS | FX_FONTS;
+            fx |= FX_METRICS | FX_FONTS | FX_POS;
             break;
         }
         case SET_POS_X: {
-            static const int32_t kPx[] = { -80, -50, -25, 0, 25, 50, 80 };
+            if (dir == 2) { ui_start_edit_setting(u, sid); return; }
+            static const int32_t kPx[] = { -100, -75, -50, -25, 0, 25, 50, 75, 100 };
             c->pos_x = (int8_t)cycle_i32(kPx, sizeof(kPx) / sizeof(kPx[0]), c->pos_x, dir);
             fx |= FX_POS;
             break;
         }
         case SET_POS_Y: {
-            static const int32_t kPy[] = { -80, -65, -56, -40, -20, 0, 25, 50, 80 };
+            if (dir == 2) { ui_start_edit_setting(u, sid); return; }
+            static const int32_t kPy[] = { -100, -75, -56, -40, -20, 0, 25, 50, 75, 100 };
             c->pos_y = (int8_t)cycle_i32(kPy, sizeof(kPy) / sizeof(kPy[0]), c->pos_y, dir);
             fx |= FX_POS;
             break;
@@ -2025,24 +2100,14 @@ static void ui_cycle_setting(Ui *u, SettingId sid, int dir) {
         }
         case SET_PLACEHOLDER:
             if (dir != 2) return;
-            u->editing_placeholder = true;
-            ui_clear_input(u);
-            if (u->placeholder_u16.len > 0) {
-                size_t cl = u->placeholder_u16.len < MAX_TEXT ? u->placeholder_u16.len : MAX_TEXT;
-                memcpy(u->text, u->placeholder_u16.data, cl * sizeof(uint16_t));
-                u->text_len = cl;
-                u->text[cl] = 0;
-                u->anchor = 0;
-                u->caret = cl;
-            }
-            ui_update_stops(u);
-            ui_redraw(u);
+            ui_start_edit_setting(u, sid);
             return;
         case SET_INDEX_USER:
             c->index_user_folders = !c->index_user_folders;
             fx |= FX_INDEX;
             break;
         case SET_MAX_FILES: {
+            if (dir == 2) { ui_start_edit_setting(u, sid); return; }
             static const int32_t kMf[] = { 10000, 25000, 60000, 100000, 200000, 500000 };
             c->max_files = (size_t)cycle_i32(kMf, sizeof(kMf) / sizeof(kMf[0]), (int32_t)c->max_files, dir);
             fx |= FX_INDEX;
@@ -2207,8 +2272,8 @@ static void ui_reset_selected_default(Ui *u) {
         case SET_THEME:         c->theme = THEME_AUTO; fx |= FX_THEME; break;
         case SET_BACKDROP:      c->backdrop = BACKDROP_GLASS; fx |= FX_THEME; break;
         case SET_OPACITY:       c->opacity = 16; if (c->backdrop == BACKDROP_GLASS) fx |= FX_THEME; break;
-        case SET_WIDTH:         c->width = 80; fx |= FX_METRICS; break;
-        case SET_HEIGHT:        c->height = 100; fx |= FX_METRICS | FX_FONTS; break;
+        case SET_WIDTH:         c->width = 28; fx |= FX_METRICS | FX_POS; break;
+        case SET_HEIGHT:        c->height = 50; fx |= FX_METRICS | FX_FONTS | FX_POS; break;
         case SET_POS_X:         c->pos_x = 0; fx |= FX_POS; break;
         case SET_POS_Y:         c->pos_y = -56; fx |= FX_POS; break;
         case SET_FONT:          config_set_str(&c->font, "Bahnschrift"); fx |= FX_FONTS; break;
@@ -2233,18 +2298,71 @@ static void ui_reset_selected_default(Ui *u) {
 }
 
 static bool ui_commit_inline_edit(Ui *u) {
-    if (u->editing_placeholder) {
+    if (u->editing_setting >= 0) {
+        SettingId sid = (SettingId)u->editing_setting;
+        u->editing_setting = -1;
         ByteBuf pb = {0};
         wtf8_push(&pb, u->text, u->text_len);
-        config_set_str(&u->cfg.placeholder, pb.data ? (const char *)pb.data : "");
-        u->placeholder_u16.len = 0;
-        utf8_to_wbuf(u->cfg.placeholder, strlen(u->cfg.placeholder), &u->placeholder_u16);
-        bb_free(&pb);
-        u->editing_placeholder = false;
         ui_clear_input(u);
-        ui_save_config(u);
-        ui_refresh(u, false);
-        ui_redraw(u);
+        if (sid == SET_PLACEHOLDER) {
+            config_set_str(&u->cfg.placeholder, pb.data ? (const char *)pb.data : "");
+            u->placeholder_u16.len = 0;
+            utf8_to_wbuf(u->cfg.placeholder, strlen(u->cfg.placeholder), &u->placeholder_u16);
+            bb_free(&pb);
+            ui_save_config(u);
+            ui_refresh(u, false);
+            ui_redraw(u);
+            return true;
+        }
+        size_t slen = 0;
+        const char *s = trim_ascii_slice(pb.data ? (const char *)pb.data : "", pb.len, &slen);
+        while (slen > 0 && s[slen - 1] == '%') slen--;
+        s = trim_ascii_slice(s, slen, &slen);
+        char nb[32];
+        bool ok = false;
+        int64_t val = 0;
+        if (slen > 0 && slen < sizeof(nb)) {
+            memcpy(nb, s, slen);
+            nb[slen] = 0;
+            ok = parse_i64(nb, &val);
+        }
+        bb_free(&pb);
+        if (!ok) {
+            ui_refresh(u, false);
+            ui_redraw(u);
+            return true;
+        }
+        Config *c = &u->cfg;
+        uint32_t fx = 0;
+        switch (sid) {
+            case SET_OPACITY:
+                c->opacity = (uint8_t)(val < 0 ? 0 : (val > 90 ? 90 : val));
+                if (c->backdrop == BACKDROP_GLASS) fx |= FX_THEME;
+                break;
+            case SET_WIDTH:
+                c->width = (uint16_t)(val < 15 ? 15 : (val > 100 ? 100 : val));
+                fx |= FX_METRICS | FX_POS;
+                break;
+            case SET_HEIGHT:
+                c->height = (uint16_t)(val < 20 ? 20 : (val > 100 ? 100 : val));
+                fx |= FX_METRICS | FX_FONTS | FX_POS;
+                break;
+            case SET_POS_X:
+                c->pos_x = (int8_t)(val < -100 ? -100 : (val > 100 ? 100 : val));
+                fx |= FX_POS;
+                break;
+            case SET_POS_Y:
+                c->pos_y = (int8_t)(val < -100 ? -100 : (val > 100 ? 100 : val));
+                fx |= FX_POS;
+                break;
+            case SET_MAX_FILES:
+                c->max_files = (size_t)(val < 1000 ? 1000 : (val > 2000000 ? 2000000 : val));
+                fx |= FX_INDEX;
+                break;
+            default:
+                break;
+        }
+        ui_apply_setting_effects(u, fx);
         return true;
     }
     if (u->edit_sub_idx >= 0) {
@@ -2324,7 +2442,7 @@ static bool is_configure_target(const uint16_t *t, size_t len) {
 
 static void ui_activate(Ui *u, size_t idx, bool as_admin) {
     if (u->page != PAGE_SEARCH) {
-        if (u->editing_placeholder || u->adding_item || u->edit_sub_idx >= 0) {
+        if (u->editing_setting >= 0 || u->adding_item || u->edit_sub_idx >= 0) {
             ui_commit_inline_edit(u);
             return;
         }
@@ -2368,10 +2486,10 @@ static void ui_activate(Ui *u, size_t idx, bool as_admin) {
 
 static void ui_fix_scroll(Ui *u) {
     int32_t avail = u->m.w - m_px(&u->m, 18.0f) - u->m.text_x - m_px(&u->m, 4.0f);
-    int32_t cx = u->stops[u->caret];
-    int32_t tw = u->stops[u->text_len];
+    int32_t cx = u->stops[u->caret] + u->ime_comp_w;
+    int32_t tw = u->stops[u->text_len] + u->ime_comp_w;
     if (cx - u->scroll > avail) u->scroll = cx - avail;
-    if (cx < u->scroll) u->scroll = cx;
+    if (u->stops[u->caret] < u->scroll) u->scroll = u->stops[u->caret];
     if (tw - u->scroll < avail) u->scroll = (tw - avail) > 0 ? (tw - avail) : 0;
 }
 
@@ -2382,7 +2500,7 @@ static void ui_text_changed_impl(Ui *u, bool reset_hist_cursor) {
         u->search_hist.cursor = u->search_hist.count;
     }
     ui_update_stops(u);
-    if (!u->adding_item && !u->editing_placeholder && u->edit_sub_idx < 0) {
+    if (!u->adding_item && u->editing_setting < 0 && u->edit_sub_idx < 0) {
         ui_refresh(u, true);
     }
     ui_fix_scroll(u);
@@ -2492,8 +2610,8 @@ static void ui_go_back(Ui *u) {
         ui_redraw(u);
         return;
     }
-    if (u->editing_placeholder || u->adding_item || u->edit_sub_idx >= 0) {
-        u->editing_placeholder = false;
+    if (u->editing_setting >= 0 || u->adding_item || u->edit_sub_idx >= 0) {
+        u->editing_setting = -1;
         u->adding_item = false;
         u->edit_sub_idx = -1;
         ui_clear_input(u);
@@ -2539,9 +2657,10 @@ static bool ui_on_key(Ui *u, uint16_t vk) {
     bool ctrl = key_down(VK_CONTROL);
     bool shift = key_down(VK_SHIFT);
     bool alt = key_down(VK_MENU);
+    bool ctrl_only = ctrl && !alt;
     uint8_t mods = (uint8_t)((alt ? MOD_BIT_ALT : 0) | (ctrl ? MOD_BIT_CTRL : 0) | (shift ? MOD_BIT_SHIFT : 0));
     bool has_sel = (u->caret != u->anchor);
-    bool inline_edit = u->adding_item || u->editing_placeholder || u->edit_sub_idx >= 0;
+    bool inline_edit = u->adding_item || u->editing_setting >= 0 || u->edit_sub_idx >= 0;
 
     if (keybind_matches(u->cfg.hk_back, mods, vk)) {
         u->suppress_char = true;
@@ -2669,7 +2788,7 @@ static bool ui_on_key(Ui *u, uint16_t vk) {
             }
             {
                 size_t lo = u->caret < u->anchor ? u->caret : u->anchor;
-                size_t to = (has_sel && !shift) ? lo : (ctrl ? ui_word_left(u, u->caret) : ui_prev_pos(u, u->caret));
+                size_t to = (has_sel && !shift) ? lo : (ctrl_only ? ui_word_left(u, u->caret) : ui_prev_pos(u, u->caret));
                 ui_move_caret(u, to, shift);
             }
             return true;
@@ -2680,7 +2799,7 @@ static bool ui_on_key(Ui *u, uint16_t vk) {
             }
             {
                 size_t hi = u->caret > u->anchor ? u->caret : u->anchor;
-                size_t to = (has_sel && !shift) ? hi : (ctrl ? ui_word_right(u, u->caret) : ui_next_pos(u, u->caret));
+                size_t to = (has_sel && !shift) ? hi : (ctrl_only ? ui_word_right(u, u->caret) : ui_next_pos(u, u->caret));
                 ui_move_caret(u, to, shift);
             }
             return true;
@@ -2689,7 +2808,7 @@ static bool ui_on_key(Ui *u, uint16_t vk) {
         case VK_BACK:
             if (!ui_delete_sel(u)) {
                 if (u->caret == 0) return true;
-                size_t from = ctrl ? ui_word_left(u, u->caret) : ui_prev_pos(u, u->caret);
+                size_t from = ctrl_only ? ui_word_left(u, u->caret) : ui_prev_pos(u, u->caret);
                 ui_text_drain(u, from, u->caret);
                 u->caret = from;
                 u->anchor = from;
@@ -2703,7 +2822,7 @@ static bool ui_on_key(Ui *u, uint16_t vk) {
         case VK_DELETE:
             if (!ui_delete_sel(u)) {
                 if (u->caret >= u->text_len) return true;
-                size_t to = ctrl ? ui_word_right(u, u->caret) : ui_next_pos(u, u->caret);
+                size_t to = ctrl_only ? ui_word_right(u, u->caret) : ui_next_pos(u, u->caret);
                 ui_text_drain(u, u->caret, to);
                 u->anchor = u->caret;
             }
@@ -2717,13 +2836,13 @@ static bool ui_on_key(Ui *u, uint16_t vk) {
             break;
     }
 
-    if (ctrl && vk == 'A') {
+    if (ctrl_only && !shift && vk == 'A') {
         u->anchor = 0;
         u->caret = u->text_len;
         ui_caret_moved(u);
         return true;
     }
-    if (ctrl && (vk == 'C' || vk == 'X')) {
+    if (ctrl_only && !shift && (vk == 'C' || vk == 'X')) {
         if (has_sel) {
             size_t a = u->caret < u->anchor ? u->caret : u->anchor;
             size_t b = u->caret > u->anchor ? u->caret : u->anchor;
@@ -2734,13 +2853,15 @@ static bool ui_on_key(Ui *u, uint16_t vk) {
             }
         } else if (u->page == PAGE_SEARCH && u->sel < u->items.len) {
             const ResultItem *it = &u->items.items[u->sel];
-            if (it->kind == KIND_FILE || it->kind == KIND_FOLDER || it->kind == KIND_URL || it->kind == KIND_RUN) {
+            if (it->kind == KIND_FILE || it->kind == KIND_FOLDER || it->kind == KIND_URL) {
                 set_clipboard(u->hwnd, it->target, it->target_len);
+            } else if (it->kind == KIND_RUN) {
+                set_clipboard(u->hwnd, it->title, it->title_len);
             }
         }
         return true;
     }
-    if (ctrl && vk == 'V') {
+    if (ctrl_only && !shift && vk == 'V') {
         WBuf clip = {0};
         if (get_clipboard(u->hwnd, &clip)) {
             for (size_t i = 0; i < clip.len; i++) {
@@ -2916,6 +3037,7 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 }
                             }
                         }
+                        ui_fix_scroll(u);
                         ime_position(u);
                         ui_redraw_range(u, 0, u->m.input_h);
                     }
@@ -2928,6 +3050,7 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 u->ime_comp_len = 0;
                 u->ime_comp[0] = 0;
                 u->ime_comp_w = 0;
+                ui_fix_scroll(u);
                 ui_redraw_range(u, 0, u->m.input_h);
             }
             return 0;
@@ -2965,7 +3088,7 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     u->caret = p;
                     ui_caret_moved(u);
                 }
-            } else if ((x != u->last_mx || y != u->last_my) && !u->capturing_hk && !u->adding_item && !u->editing_placeholder && u->edit_sub_idx < 0) {
+            } else if ((x != u->last_mx || y != u->last_my) && !u->capturing_hk && !u->adding_item && u->editing_setting < 0 && u->edit_sub_idx < 0) {
                 int32_t i = ui_logical_row_at(u, y);
                 if (i >= 0 && (size_t)i != u->sel) {
                     size_t old = u->sel;
@@ -3029,15 +3152,21 @@ static LRESULT CALLBACK ui_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_ERASEBKGND:
             return 1;
-        case WM_DPICHANGED:
-            ui_set_dpi(u, (uint32_t)(wp & 0xFFFFu));
+        case WM_DPICHANGED: {
+            HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi;
+            memset(&mi, 0, sizeof(mi));
+            mi.cbSize = sizeof(mi);
+            RECT wa = GetMonitorInfoW(mon, &mi) ? mi.rcWork : u->mon_work;
+            ui_set_monitor_metrics(u, wa, (uint32_t)(wp & 0xFFFFu));
             if (u->visible) {
                 if (!u->has_fonts) ui_rebuild_fonts(u);
                 ui_layout(u);
-                SetWindowPos(hwnd, NULL, u->win_x, u->win_y, u->m.w, u->win_h, SWP_NOZORDER | SWP_NOACTIVATE);
+                ui_reposition(u);
                 ui_redraw(u);
             }
             return 0;
+        }
         case WM_CLOSE:
             if (!u->picker_open) ui_hide_with(u, true, NULL);
             return 0;
@@ -3125,7 +3254,11 @@ void ui_run(bool show_now) {
     wb_free(&exe_buf);
 
     u->mdc = NULL;
-    u->m = metrics_new(96, u->cfg.width, u->cfg.height);
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &u->mon_work, 0)) {
+        u->mon_work = (RECT){ 0, 0, 1920, 1032 };
+    }
+    u->dpi = get_window_dpi(hwnd);
+    u->m = metrics_new(u->mon_work, u->cfg.width, u->cfg.height);
     u->dark = true;
     u->backdrop = true;
     u->c = compute_colors(true, u->cfg.backdrop, true);
@@ -3133,13 +3266,13 @@ void ui_run(bool show_now) {
     u->last_mx = -1;
     u->last_my = -1;
     u->press_row = -1;
+    u->editing_setting = -1;
     u->edit_sub_idx = -1;
     u->indexer = indexer_spawn(hwnd, &u->cfg);
     history_load(&u->history);
     favorites_load(&u->favorites);
 
     g_ui = u;
-    ui_set_dpi(u, get_window_dpi(hwnd));
     ui_load_newest_apps(u);
     if (!u->apps) ui_maybe_refresh_apps(u, true);
     sync_startup_task(u->cfg.start_at_login, u->exe, hwnd);

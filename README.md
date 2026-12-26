@@ -6,13 +6,13 @@ A minimal native application and file launcher for Windows 11 written in pure CR
 
 <img src="assets/preview.png" width="820" alt="Lyaris">
 
-Single `~137 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependencies
+Single `~140 KB` executable · `~0.1–0.4 MB` idle RAM · zero runtime dependencies
 
 </div>
 
 ## Size & RAM
 
-- **Binary:** `137.0 KB` single portable executable (5 core Win32 DLLs, zero CRT)
+- **Binary:** `139.5 KB` single portable executable (5 core Win32 DLLs, zero CRT)
 - **Config:** `%LOCALAPPDATA%\Lyaris\config.ini` (editable in-app via **Configure**)
 
 | Setup | Idle RAM | Background Processes |
@@ -47,14 +47,14 @@ Open **Configure** directly inside Lyaris.
 | `Theme` | `Auto` | `Auto`, `Dark`, `Light` |
 | `Backdrop` | `Glass` | `Glass`, `Acrylic`, `Mica`, `Solid` |
 | `Opacity` | `16%` | `0%` – `90%` |
-| `Width` | `80%` | `60%` – `200%` |
-| `Height` | `100%` | `70%` – `150%` |
-| `Position X` | `0` | `-80` – `80` |
-| `Position Y` | `-56` | `-80` – `80` |
+| `Width` | `28%` | `15%` – `100%` |
+| `Height` | `50%` | `20%` – `100%` |
+| `Position X` | `0` | `-100` – `100` |
+| `Position Y` | `-56` | `-100` – `100` |
 | `Font` | `Bahnschrift` | 8 presets (or any installed font in `config.ini`) |
 | `Placeholder` | *(blank)* | Custom text |
 | `Index User Folders` | `On` | `On`, `Off` |
-| `Max Files` | `60000` | `10000` – `500000` |
+| `Max Files` | `60000` | `1000` – `2000000` |
 | `Open` | `Alt+Space` | `Win`, `LWin`, `RWin`, or key combo |
 | `Favorite` | `Ctrl+F` | Key combo or `None` |
 | `Hide` | `Ctrl+H` | Key combo or `None` |
@@ -70,9 +70,11 @@ Open **Configure** directly inside Lyaris.
 | `Custom Commands` | `40` | `Name \| aliases = command` (`@` hides console) |
 | `Hidden Items` | `0` | File picker list |
 
+> **`Disable Windows Start`:** Requires admin (UAC). Disables the Windows Search (`WSearch`) service system-wide (affecting File Explorer/Outlook search), terminates `StartMenuExperienceHost.exe` and `SearchHost.exe`, and injects `lyaris_tb.dll` into `explorer.exe` to hide the Start button.
+
 ## Build
 
-Requires MinGW-w64 GCC (`gcc`, `g++`, `windres`, `objdump`).
+Requires MinGW-w64 GCC (`gcc`, `windres`, `objdump`).
 
 ```powershell
 .\build.ps1            # native CPU build

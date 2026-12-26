@@ -20,7 +20,6 @@ function Find-Tool([string]$name) {
 }
 
 $gcc     = Find-Tool 'gcc'
-$gxx     = Find-Tool 'g++'
 $windres = Find-Tool 'windres'
 $objdump = Find-Tool 'objdump'
 
@@ -36,17 +35,18 @@ $commonFlags = @(
 
 Write-Host "[1/5] Building CRT-free taskbar COM tap (lyaris_tb.dll)..."
 $tbDll = Join-Path $build 'lyaris_tb.dll'
-& $gxx -shared -Oz -flto -s -nostdlib -fno-exceptions -fno-rtti -fno-ident `
+& $gcc -std=c11 -shared -Oz -flto -s -nostdlib -fno-ident `
+    -Wall -Wextra -Werror `
     -fno-asynchronous-unwind-tables -fno-unwind-tables `
     -fmerge-all-constants `
     -fno-align-functions -fno-align-loops -fno-align-jumps -fno-align-labels `
     -ffunction-sections -fdata-sections `
     -e DllMain `
-    (Join-Path $root 'src\taskbar.cpp') `
+    (Join-Path $root 'src\taskbar.c') `
     -o $tbDll `
     '-Wl,--kill-at,--gc-sections' `
     -lkernel32 -luser32 -lole32 -loleaut32
-if ($LASTEXITCODE -ne 0) { throw "taskbar.cpp build failed" }
+if ($LASTEXITCODE -ne 0) { throw "taskbar.c build failed" }
 $tbBytes = [System.IO.File]::ReadAllBytes($tbDll)
 
 $rle = New-Object System.Collections.Generic.List[byte] ($tbBytes.Length)
