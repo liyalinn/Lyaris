@@ -54,10 +54,6 @@ static LRESULT CALLBACK hk_ll_proc(int code, WPARAM wp, LPARAM lp) {
             bool is_down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
             bool is_up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
 
-            if (is_up && (k->vkCode == VK_LWIN || k->vkCode == VK_RWIN)) {
-                InterlockedExchange(&g_ll_held_vk, 0);
-            }
-
             bool has_solo = false;
             bool matches_solo = false;
             for (LONG i = 0; i < n; i++) {

@@ -770,7 +770,9 @@ bool config_is_hidden_str(const Config *c, const char *target) {
     char stack_buf[260];
     char *low = (len < sizeof(stack_buf)) ? stack_buf : (char *)malloc(len + 1);
     if (!low) return false;
-    ascii_lower_copy(low, target, len);
+    memcpy(low, target, len);
+    low[len] = 0;
+    fz_fold_inplace((uint8_t *)low, len);
     size_t lo = 0, hi = c->n_hidden_keys;
     bool found = false;
     while (lo < hi) {
@@ -895,7 +897,7 @@ void config_parse(Config *c, const char *text, size_t len) {
             if (target_len > 0) {
                 char *low = xstrndup(target, target_len);
                 if (low) {
-                    ascii_lower_copy(low, target, target_len);
+                    fz_fold_inplace((uint8_t *)low, target_len);
                     if (config_insert_hidden_key(c, low)) {
                         if (title_len == 0) { title = target; title_len = target_len; }
                         config_push_hidden_pair(c, title, title_len, target, target_len);
@@ -1188,7 +1190,7 @@ bool config_add_hidden(Config *c, const uint16_t *title_w, size_t tlen, const ui
 
     char *low = xstrndup(ctgt, clen);
     if (!low) { bb_free(&tb); bb_free(&gb); return false; }
-    ascii_lower_copy(low, ctgt, clen);
+    fz_fold_inplace((uint8_t *)low, clen);
     if (!config_insert_hidden_key(c, low)) {
         free(low); bb_free(&tb); bb_free(&gb); return false;
     }
@@ -1442,8 +1444,12 @@ static bool parse_cmd_line_fields(const char *line, ByteBuf *title_out, ByteBuf 
     if (eq) {
         size_t ll = 0;
         const char *lhs = trim_ascii_slice(s, (size_t)(eq - s), &ll);
-        if (ll == 0 || memchr(lhs, '/', ll) || memchr(lhs, '\\', ll) || memchr(lhs, '?', ll) ||
-            (ll >= 2 && lhs[0] == '-')) {
+        bool is_url = false;
+        for (size_t i = 0; i + 2 < ll; i++) {
+            if (lhs[i] == ':' && lhs[i + 1] == '/' && lhs[i + 2] == '/') { is_url = true; break; }
+        }
+        bool is_path = (ll >= 2 && lhs[1] == ':') || (ll >= 2 && lhs[0] == '\\' && lhs[1] == '\\');
+        if (ll == 0 || is_url || is_path || (ll >= 2 && lhs[0] == '-')) {
             eq = NULL;
         }
     }
@@ -1519,7 +1525,7 @@ static void config_rebuild_hidden_keys(Config *c) {
         size_t tl = strlen(c->hidden[i].target);
         char *low = xstrndup(c->hidden[i].target, tl);
         if (low) {
-            ascii_lower_copy(low, c->hidden[i].target, tl);
+            fz_fold_inplace((uint8_t *)low, tl);
             config_insert_hidden_key(c, low);
             free(low);
         }
@@ -1563,7 +1569,7 @@ bool config_add_hidden_line(Config *c, const char *line) {
     if (!parse_hidden_line_fields(line, &title, &tgt)) { bb_free(&title); bb_free(&tgt); return false; }
     char *low = xstrndup((const char *)tgt.data, tgt.len);
     if (!low) { bb_free(&title); bb_free(&tgt); return false; }
-    ascii_lower_copy(low, (const char *)tgt.data, tgt.len);
+    fz_fold_inplace((uint8_t *)low, tgt.len);
     bool inserted = config_insert_hidden_key(c, low);
     free(low);
     if (!inserted) { bb_free(&title); bb_free(&tgt); return false; }

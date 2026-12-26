@@ -377,7 +377,11 @@ static void scan_range(ScanTask *t) {
         if (s < floor_s && multi) {
             uint8_t comb[255];
             size_t cl = 0;
+            cl = append_seg(comb, cl, sizeof(comb), nm, nl);
             if ((p1 & 0x80000000u) == 0) {
+                uint16_t l1 = 0;
+                const uint8_t *n1 = fi_name(fi, p1, &l1);
+                cl = append_seg(comb, cl, sizeof(comb), n1, l1);
                 uint32_t pp = fi->entries[p1].parent;
                 if ((pp & 0x80000000u) == 0) {
                     uint16_t l2 = 0;
@@ -387,14 +391,10 @@ static void scan_range(ScanTask *t) {
                     size_t r = (size_t)(pp & ~0x80000000u);
                     if (r < t->n_rmeta) cl = append_seg(comb, cl, sizeof(comb), t->rmeta[r].name, t->rmeta[r].len);
                 }
-                uint16_t l1 = 0;
-                const uint8_t *n1 = fi_name(fi, p1, &l1);
-                cl = append_seg(comb, cl, sizeof(comb), n1, l1);
             } else {
                 size_t r = (size_t)(p1 & ~0x80000000u);
                 if (r < t->n_rmeta) cl = append_seg(comb, cl, sizeof(comb), t->rmeta[r].name, t->rmeta[r].len);
             }
-            cl = append_seg(comb, cl, sizeof(comb), nm, nl);
             int32_t ps = fz_score_query(t->q8, (int32_t)t->qlen, comb, (int32_t)cl, 0);
             if (ps > s) { s = ps; path_pen = 150; }
         }
@@ -469,7 +469,7 @@ static size_t scan_files(const FileIndex *fi, const History *history, uint64_t n
         }
     }
     size_t n_threads = 1;
-    if (n >= 40000) {
+    if (n >= 200000) {
         SYSTEM_INFO si;
         GetSystemInfo(&si);
         n_threads = si.dwNumberOfProcessors;

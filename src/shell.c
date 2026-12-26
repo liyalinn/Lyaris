@@ -485,8 +485,27 @@ int32_t sh_run(const uint16_t *cmdline_u, const uint16_t *verb_u) {
         wcsncpy(file, s, 2047);
         file[2047] = 0;
     } else {
-        const wchar_t *sp = s;
-        while (*sp && *sp != L' ' && *sp != L'\t') sp++;
+        const wchar_t *found_sp = NULL;
+        const wchar_t *p = s;
+        while (*p) {
+            while (*p && *p != L' ' && *p != L'\t') p++;
+            if (!*p) break;
+            size_t cl = (size_t)(p - s);
+            if (cl > 0 && cl < 2048) {
+                memcpy(file, s, cl * 2);
+                file[cl] = 0;
+                DWORD ca = GetFileAttributesW(file);
+                if (ca != INVALID_FILE_ATTRIBUTES && (ca & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    found_sp = p;
+                }
+            }
+            while (*p == L' ' || *p == L'\t') p++;
+        }
+        const wchar_t *sp = found_sp;
+        if (!sp) {
+            sp = s;
+            while (*sp && *sp != L' ' && *sp != L'\t') sp++;
+        }
         size_t len = (size_t)(sp - s);
         if (len >= 2048) len = 2047;
         memcpy(file, s, len * 2);

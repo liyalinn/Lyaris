@@ -347,8 +347,16 @@ static void test_in_ui_config_mutations_and_hotkeys(void) {
     CHECK(config_add_command_line(&c, "https://example.com/search?q=1"));
     CHECK(c.n_commands == n0 + 2);
     CHECK(strcmp(c.commands[n0 + 1].target, "https://example.com/search?q=1") == 0);
+    CHECK(config_add_command_line(&c, "Play/Pause | pp = @cmd.exe /c echo play"));
+    CHECK(c.n_commands == n0 + 3);
+    CHECK(strcmp(c.commands[n0 + 2].title, "Play/Pause") == 0);
+    CHECK(strcmp(c.commands[n0 + 2].target, "@cmd.exe /c echo play") == 0);
+    CHECK(config_add_command_line(&c, "Help? = notepad.exe"));
+    CHECK(c.n_commands == n0 + 4);
+    CHECK(strcmp(c.commands[n0 + 3].title, "Help?") == 0);
+    CHECK(strcmp(c.commands[n0 + 3].target, "notepad.exe") == 0);
     CHECK(config_remove_command(&c, n0));
-    CHECK(c.n_commands == n0 + 1);
+    CHECK(c.n_commands == n0 + 3);
     config_reset_default_commands(&c);
     CHECK(c.n_commands == n0);
 
@@ -356,6 +364,9 @@ static void test_in_ui_config_mutations_and_hotkeys(void) {
     CHECK(c.n_hidden == 1);
     CHECK(strcmp(c.hidden[0].title, "Noise") == 0);
     CHECK(config_is_hidden_str(&c, "c:\\tools\\noise.exe"));
+    CHECK(config_add_hidden_line(&c, "Cy = C:\\Docs\\\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82.txt"));
+    CHECK(config_is_hidden_str(&c, "C:\\Docs\\\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82.txt"));
+    CHECK(config_remove_hidden(&c, 1));
     CHECK(config_update_hidden_line(&c, 0, "Quiet = C:\\Tools\\Other.exe"));
     CHECK(!config_is_hidden_str(&c, "c:\\tools\\noise.exe"));
     CHECK(config_is_hidden_str(&c, "c:\\tools\\other.exe"));
@@ -616,6 +627,38 @@ static void test_multi_hotkey_ini_and_parent_path_search(void) {
     CHECK(rl.len >= 2);
     CHECK(wcscmp((const wchar_t *)rl.items[0].target, L"C:\\Games\\Minecraft\\ResourcePacks") == 0);
     CHECK(wcscmp((const wchar_t *)rl.items[1].target, L"C:\\Games\\Terraria\\ResourcePacks") == 0);
+
+    char long_parent[250];
+    memset(long_parent, 'x', sizeof(long_parent));
+    memcpy(long_parent, "SuperFolder_", 12);
+    FileIndex fi2 = {0};
+    fi2.roots = roots;
+    fi2.root_lens = rlens;
+    fi2.n_roots = 2;
+    FileEntry ents2[2];
+    uint32_t lp_off = (uint32_t)fi2.names.len;
+    bb_push_bytes(&fi2.names, long_parent, sizeof(long_parent));
+    ents2[0] = (FileEntry){ lp_off, 0x80000001u, (uint16_t)sizeof(long_parent), 1,
+                            fi_char_mask((const uint8_t *)long_parent, sizeof(long_parent)) };
+    uint32_t fn_off = (uint32_t)fi2.names.len;
+    bb_push_str(&fi2.names, "TargetNote.txt");
+    ents2[1] = (FileEntry){ fn_off, 0, 14, 0, fi_char_mask((const uint8_t *)"TargetNote.txt", 14) };
+    fi2.entries = ents2;
+    fi2.n_entries = 2;
+    SearchCtx cx2 = { NULL, &fi2, &hist, &favs, &cfg, 0 };
+    search_run(L"superfolder targetnote", 22, &cx2, &rl);
+    CHECK(rl.len == 1);
+    CHECK(wcscmp((const wchar_t *)rl.items[0].title, L"TargetNote.txt") == 0);
+    bb_free(&fi2.names);
+
+    char long_utf8[300];
+    for (int i = 0; i < 95; i++) {
+        long_utf8[i * 3 + 0] = (char)0xE4;
+        long_utf8[i * 3 + 1] = (char)0xB8;
+        long_utf8[i * 3 + 2] = (char)0xAD;
+    }
+    long_utf8[95 * 3] = 0;
+    CHECK(score_s("\xE4\xB8\xAD\xE4\xB8\xAD", long_utf8, false) > 0);
 
     result_list_free(&rl);
     bb_free(&fi.names);

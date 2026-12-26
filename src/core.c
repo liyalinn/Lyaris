@@ -74,6 +74,9 @@ void fz_fold_inplace(uint8_t *b, size_t len) {
 
 static int fold(const uint8_t *s, int slen, uint8_t *b) {
     int n = slen > MAXN ? MAXN : slen;
+    if (slen > MAXN) {
+        while (n > 0 && (s[n] & 0xC0u) == 0x80u) n--;
+    }
     memcpy(b, s, (size_t)n);
     fz_fold_inplace(b, (size_t)n);
     return n;
